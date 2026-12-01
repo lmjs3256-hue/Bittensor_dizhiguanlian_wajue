@@ -333,7 +333,18 @@ def test_sync_toast_names_updated_subnet_and_old_new_owner():
     assert "previous_book" in js
 
 
-def test_auto_sync_respects_weekly_interval(monkeypatch):
+def test_auto_sync_interval_is_daily(monkeypatch):
+    """1.0.32：项目方地址库默认每天自动同步，而非每 7 天。"""
+    assert main_module.SUBNET_OWNER_SYNC_INTERVAL_SECONDS == 24 * 60 * 60
+    assert main_module.SUBNET_OWNER_SYNC_CHECK_SECONDS == 60 * 60
+    import inspect
+    default = inspect.signature(
+        service_module.LinkService.auto_sync_subnet_owners
+    ).parameters["min_interval_minutes"].default
+    assert default == 24 * 60
+
+
+def test_auto_sync_respects_configured_interval(monkeypatch):
     patch_registry(monkeypatch, registry())
     with TemporaryDirectory() as directory:
         database, service = build_service(directory)

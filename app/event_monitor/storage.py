@@ -629,6 +629,37 @@ class Store:
                               [*params, max(1, min(500, limit)), max(0, offset)]).fetchall()
             return [self._decode_event(row) for row in rows]
 
+    def pending_identity_events(self, network: str) -> list[dict[str, Any]]:
+        """身份变更事件里仍停在“正在核验”的记录，供启动回填重新补全。"""
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT * FROM events
+                   WHERE network=? AND enrichment_status='pending'
+                     AND event_name IN ('SubtensorModule.SubnetIdentitySet',
+                                        'SubtensorModule.SubnetIdentityRemoved')
+                   ORDER BY first_seen_at ASC""",
+                (network,),
+            ).fetchall()
+            return [self._decode_event(row) for row in rows]
+
+    def coldkey_swap_event_exists(self, network: str, raw_id: str) -> bool:
+        """回填前按 raw_id 判断链上事件是否已入库，避免重复推送。"""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT 1 FROM raw_chain_events WHERE network=? AND raw_id=?",
+                (network, raw_id),
+            ).fetchone()
+            return row is not None
+
+    def insert_synthetic_chain_events(
+        self, network: str, height: int, block_hash: str, event_at: str,
+        raw_rows: list[dict[str, Any]], event_rows: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """写入回填产生的合成链上事件（复用 process_chain_block 的落库口径）。"""
+        return self.process_chain_block(
+            network, height, block_hash, block_hash, None, raw_rows, event_rows,
+        )
+
     def list_subnet_events(self, network: str, netuid: int) -> list[dict[str, Any]]:
         with self.connect() as db:
             rows = db.execute(

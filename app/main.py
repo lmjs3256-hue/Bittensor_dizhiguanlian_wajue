@@ -71,9 +71,11 @@ SEED_BOOKS_ENABLED = True
 SEED_SUBNET_WATCH_ENABLED = False
 # 官方交易所名单默认导入：每次启动在后台静默同步一次（有 key 才发请求）。
 AUTO_EXCHANGE_SYNC_ENABLED = True
-# 子网项目方地址：启动时检查一次，此后每小时检查是否已满 7 天。
+# 子网项目方地址：启动时检查一次，此后每小时检查是否已满 1 天。
+# 1.0.32 起由 7 天缩短为每天自动从链上刷新 owner 地址与子网名称，
+# 使 SN10 冷键交换这类变更能在一天内被地址库自动跟上。
 AUTO_SUBNET_OWNER_SYNC_ENABLED = True
-SUBNET_OWNER_SYNC_INTERVAL_SECONDS = 7 * 24 * 60 * 60
+SUBNET_OWNER_SYNC_INTERVAL_SECONDS = 24 * 60 * 60
 SUBNET_OWNER_SYNC_CHECK_SECONDS = 60 * 60
 # 内置固定名单（人工确认的交易所/验证者/公共地址）：每次启动幂等写入地址库。
 BUILTIN_ADDRESSES_ENABLED = True
@@ -380,7 +382,7 @@ def _request_subnet_lifecycle_sync(rule_id: str, netuid: int, event: dict[str, A
 
 
 async def _auto_sync_subnet_owners() -> None:
-    """每周检查一次链上子网项目方；失败只记录状态，不影响服务启动。"""
+    """每天检查一次链上子网项目方；失败只记录状态，不影响服务启动。"""
 
     try:
         await asyncio.to_thread(
@@ -393,7 +395,7 @@ async def _auto_sync_subnet_owners() -> None:
 
 
 async def _subnet_owner_scheduler() -> None:
-    """每小时检查一次，服务连续运行跨过 7 天时也会自动更新。"""
+    """每小时检查一次，服务连续运行跨过 1 天时也会自动更新。"""
 
     while True:
         await _auto_sync_subnet_owners()

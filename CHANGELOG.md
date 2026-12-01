@@ -1,5 +1,31 @@
 # 变更记录
 
+## 1.0.32 · 补齐冷键交换生命周期推送与身份核验闭环 · 2026-12-01
+
+### 现象与根因
+
+用户反馈三点，均已用链上与事件库数据坐实：
+
+1. “SN待定 子网身份信息已设置，正在核验变更内容”永久没有下文。事件库 20 条身份事件 `enrichment_status` 全是 `pending`，`event_history` 里没有任何 `enriched` 记录；全库仅 6 条成功补全全是冷键交换。
+2. 新 runtime（spec 497）下 `SubnetIdentitySet` 的事件属性解析成空字典，规则的 `netuid_index: 0` 取不到值，netuid 丢失；而补全提交条件写成 `netuid is not None or rule_id == "coldkey_swapped"`，身份事件 netuid 为空时**根本不提交核验任务**，所以停在“正在核验”。
+3. SN10 项目方地址 `5HK5…UUt5` 于 2026-11-29 01:19 发起冷键交换（链上 `ColdkeySwapAnnouncements` 记录执行块 9642854，预计 12-04 可执行）。规则库只监听了完成事件 `ColdkeySwapped`，完全没有发起事件 `ColdkeySwapAnnounced`，因此本地库没有任何相关记录，也没有推送。链上事实经直连 Finney RPC 的 `state_getStorage` 查询确认。
+
+### 改动
+
+- `event_rules.json` 新增冷键交换生命周期 4 条规则：`ColdkeySwapAnnounced`（发起）、`ColdkeySwapReset`、`ColdkeySwapDisputed`、`ColdkeySwapCleared`，并同步加入模拟信号目录；发起类事件一律按发起方冷键定位关联子网。
+- `chain.py`：所有 `pending` 事件都提交补全，不再因 netuid 缺失跳过；新增身份事件无 netuid 时的兜底（从同区块 extrinsic 取 netuid，取不到则给出“SN待核实…需人工核实”的明确结论并推送 `enriched`）；新增冷键交换发起类补全，按发起方/旧/新冷键在事件块反查 `SubnetOwner`，并用本地 `SNx` 项目方库兜底；完成事件补全也改为旧+新冷键双查，减少“SN未定位”。
+- `chain.py` 新增一次性回填：启动时重新核验所有卡住的 pending 身份事件，并从链上 `ColdkeySwapAnnouncements` 补齐已发起但未入库的项目方冷键交换事件并推送；用 `chain:lifecycle-backfill:v1` 状态标记避免重复。
+- `storage.py` 新增 `pending_identity_events`、`coldkey_swap_event_exists`、`insert_synthetic_chain_events` 三个查询/写入口。
+- 项目方地址库自动同步周期由 7 天缩短为**每天**（`main.py` 的 `SUBNET_OWNER_SYNC_INTERVAL_SECONDS`、`service.py` 的 `auto_sync_subnet_owners` 默认参数），使链上 owner 变更在一天内进入地址库。
+- 按用户确认：链上确实拿不到子网编号的事件照常推送，摘要明确标注“待核实”和原因，不再只写“SN待定”。
+
+### 验证
+
+- 新增 `tests/test_event_lifecycle.py`（6 条）：生命周期规则加载、发起事件按发起方定位 SN10、未定位时明确标注待核实、完成事件旧冷键回退、无 netuid 身份事件给出明确结论、pending 事件可被回填列出。
+- 新增 `test_auto_sync_interval_is_daily` 锁定每天同步周期，防止回退。
+- 相关测试 `test_subnet_owners.py` + `test_event_lifecycle.py` 18 passed。
+- 全量 pytest **868 passed**（1.0.31 基线 861，净增 7）。
+
 ## 1.0.31 · 修复 GitHub 采集线程启动崩溃导致事件流停摆 · 2026-11-27
 
 ### 现象与根因

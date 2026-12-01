@@ -31,6 +31,17 @@ from .substrate_adapter import AsyncSubstrateAdapter
 LOG = logging.getLogger(__name__)
 EVENT_PARSER_STATE = "chain:dict-event-parser:v2"
 EVENT_PARSER_BACKFILL_BLOCKS = max(0, int(os.getenv("WALLET_LINK_EVENT_BACKFILL_BLOCKS", "200")))
+# 冷键交换生命周期里以“发起方冷键”（who / coldkey）为主体的事件，
+# 统一按发起方冷键反查 SubnetOwner 定位子网编号。
+COLDKEY_SWAP_ANNOUNCE_RULE_IDS = frozenset({
+    "coldkey_swap_announced", "coldkey_swap_reset",
+    "coldkey_swap_disputed", "coldkey_swap_cleared",
+})
+COLDKEY_SWAP_STORAGE = "ColdkeySwapAnnouncements"
+# 身份事件在部分 runtime 下事件属性无法解出 netuid，补全省略时的明确状态说明。
+IDENTITY_NETUID_UNRESOLVED = "SN待核实"
+LIFECYCLE_BACKFILL_STATE = "chain:lifecycle-backfill:v1"
+LIFECYCLE_BACKFILL_VERSION = 1
 
 
 def _json_value(value: Any) -> Any:
@@ -1010,10 +1021,10 @@ class ChainCollector:
                     self.subnet_lifecycle_callback(rule_id, int(netuid), dict(event))
                 except Exception:
                     LOG.exception("Subnet lifecycle callback failed for SN%s", netuid)
-            if (
-                event.get("enrichment_status") == "pending"
-                and (netuid is not None or rule_id == "coldkey_swapped")
-            ):
+            # 身份事件在新 runtime 下 attributes 可能解不出 netuid，仍然必须提交补全：
+            # 补全任务会在链上按区块信息兜底定位子网，无法定位时也要给出明确结论并推送，
+            # 不能让 summary 永远停在“正在核验变更内容”。
+            if event.get("enrichment_status") == "pending":
                 self._enrichment_executor.submit(self._enrich_and_update, event)
         self.last_spec_version = spec_version
         return created
@@ -1022,8 +1033,13 @@ class ChainCollector:
         try:
             substrate = self._worker_substrate()
             block_hash = event["block_hash"]
-            if (event.get("details") or {}).get("rule_id") == "coldkey_swapped":
+            rule_id = str((event.get("details") or {}).get("rule_id") or "")
+            if rule_id == "coldkey_swapped":
                 enriched = self.enrich_coldkey_swap(dict(event), block_hash, substrate)
+            elif rule_id in COLDKEY_SWAP_ANNOUNCE_RULE_IDS:
+                enriched = self.enrich_coldkey_swap_announcement(dict(event), block_hash, substrate)
+            elif rule_id in {"subnet_identity_set", "subnet_identity_removed"} and event.get("netuid") is None:
+                enriched = self.enrich_identity_without_netuid(dict(event), block_hash, substrate)
             else:
                 header = _result(substrate.rpc_request("chain_getHeader", [block_hash]))
                 parent_hash = str(header.get("parentHash", ""))
@@ -1054,17 +1070,11 @@ class ChainCollector:
         fields = (event.get("details") or {}).get("fields") or {}
         old_coldkey = str(fields.get("old_coldkey") or "")
         new_coldkey = str(fields.get("new_coldkey") or "")
-        netuids: list[int] = []
-        for key, owner in substrate.query_map(
-            module="SubtensorModule",
-            storage_function="SubnetOwner",
-            block_hash=block_hash,
-        ):
-            if _account_equal(new_coldkey, owner):
-                netuid = _number(getattr(key, "value", key))
-                if netuid is not None:
-                    netuids.append(int(netuid))
-        netuids = sorted(set(netuids))
+        # 完成事件同时用旧、新冷键反查：旧键覆盖“事件块尚未迁移所有权”的情况，
+        # 新键覆盖已完成迁移的情况，避免只用新键导致误报 SN未定位。
+        netuids, source = self._coldkey_netuids(
+            substrate, block_hash, [old_coldkey, new_coldkey],
+        )
         if netuids:
             subnet_text = "、".join(f"SN{netuid}" for netuid in netuids)
             summary = (
@@ -1083,7 +1093,7 @@ class ChainCollector:
                 "old_coldkey": old_coldkey,
                 "new_coldkey": new_coldkey,
             },
-            "lookup": "SubtensorModule.SubnetOwner at event block",
+            "lookup": source,
         })
         return {
             "netuid": netuids[0] if len(netuids) == 1 else event.get("netuid"),
@@ -1092,6 +1102,139 @@ class ChainCollector:
             "enrichment_status": "complete",
             "last_enriched_at": now_iso(),
         }
+
+    def _coldkey_netuids(self, substrate: Any, block_hash: str,
+                         candidates: list[str]) -> tuple[list[int], str]:
+        """按候选冷键在事件块反查 SubnetOwner，返回 (netuid 列表, 命中来源)。
+
+        发起类事件与完成事件都可能出现在所有权迁移前后：把发起方、旧冷键、新冷键
+        都作为候选，能覆盖“事件块新冷键尚未成为 owner”的情况，避免误报 SN未定位。
+        """
+        wanted_strings = {str(value) for value in candidates if value}
+        netuids: set[int] = set()
+        source = "SubtensorModule.SubnetOwner at event block"
+        try:
+            for key, owner in substrate.query_map(
+                module="SubtensorModule",
+                storage_function="SubnetOwner",
+                block_hash=block_hash,
+            ):
+                for candidate in wanted_strings:
+                    if _account_equal(candidate, owner):
+                        netuid = _number(getattr(key, "value", key))
+                        if netuid is not None:
+                            netuids.add(int(netuid))
+                        break
+        except Exception as exc:
+            LOG.warning("SubnetOwner lookup failed at %s: %s", block_hash, exc)
+        if not netuids:
+            # 本地项目方台账兜底：主服务同步的 SNx 项目方冷键。
+            try:
+                watched = self.store.list_watched_addresses(self.network)
+                for item in watched:
+                    if str(item.get("address_role") or "") != "project_owner":
+                        continue
+                    book = str(item.get("library_book") or "")
+                    match = re.match(r"^SN(\d+)", book)
+                    if not match:
+                        continue
+                    if any(_account_equal(item.get("address"), candidate) for candidate in wanted_strings):
+                        netuids.add(int(match.group(1)))
+                if netuids:
+                    source = "本地 SNx 项目方地址库兜底"
+            except Exception as exc:
+                LOG.warning("Local project-owner lookup failed: %s", exc)
+        return sorted(netuids), source
+
+    def enrich_coldkey_swap_announcement(self, event: dict[str, Any], block_hash: str,
+                                         substrate: Any) -> dict[str, Any]:
+        """给冷键交换“发起/重置/争议/清除”事件补上子网编号并推送明确结论。"""
+        fields = (event.get("details") or {}).get("fields") or {}
+        rule_id = str((event.get("details") or {}).get("rule_id") or "")
+        actor = str(fields.get("who") or fields.get("coldkey") or "")
+        new_hash = str(fields.get("new_coldkey_hash") or "")
+        netuids, source = self._coldkey_netuids(substrate, block_hash, [actor])
+        details = dict(event.get("details") or {})
+        details.update({
+            "affected_subnets": netuids,
+            "coldkey_swap_announcement": {
+                "actor": actor,
+                "new_coldkey_hash": new_hash,
+            },
+            "lookup": source,
+        })
+        if netuids:
+            subnet_text = "、".join(f"SN{netuid}" for netuid in netuids)
+            action = {
+                "coldkey_swap_announced": "项目方冷键交换已发起",
+                "coldkey_swap_reset": "冷键交换发起已重置",
+                "coldkey_swap_disputed": "冷键交换发起存在争议",
+                "coldkey_swap_cleared": "冷键交换发起已清除",
+            }.get(rule_id, "冷键交换状态变化")
+            summary = f"{subnet_text} {action}：{mask_address(actor)}"
+            if new_hash:
+                summary += f"，目标冷键哈希 {new_hash[:12]}…"
+        else:
+            summary = (
+                f"SN待核实 冷键交换状态变化：{mask_address(actor)}；"
+                "未在链上 SubnetOwner 或本地项目方库中定位到关联子网，需人工核实"
+            )
+        return {
+            "netuid": netuids[0] if len(netuids) == 1 else event.get("netuid"),
+            "summary": summary,
+            "details": details,
+            "enrichment_status": "complete",
+            "last_enriched_at": now_iso(),
+        }
+
+    def enrich_identity_without_netuid(self, event: dict[str, Any], block_hash: str,
+                                       substrate: Any) -> dict[str, Any]:
+        """身份事件解不出 netuid 时，尽力从同区块 extrinsic 兜底，仍失败则明确标注。"""
+        netuid = event.get("netuid")
+        if netuid is None:
+            try:
+                block = substrate.get_block(int(event.get("block_number") or 0))
+                for extrinsic in (block or {}).get("extrinsics") or []:
+                    call = _result(extrinsic) if isinstance(extrinsic, dict) else None
+                    if not isinstance(call, dict):
+                        continue
+                    if call.get("call_module") != "SubtensorModule":
+                        continue
+                    if call.get("call_function") not in {"set_subnet_identity", "set_identity"}:
+                        continue
+                    for arg in call.get("call_args") or []:
+                        if str(arg.get("name") or "") == "netuid":
+                            netuid = _number(_json_value(arg.get("value")))
+                            break
+                    if netuid is not None:
+                        break
+            except Exception as exc:
+                LOG.warning("Identity netuid fallback from extrinsic failed: %s", exc)
+        if netuid is None:
+            details = dict(event.get("details") or {})
+            details.update({
+                "identity_netuid_unresolved": True,
+                "lookup": "事件属性与同区块 extrinsic 均未解出 netuid",
+            })
+            event["summary"] = (
+                f"{IDENTITY_NETUID_UNRESOLVED} 子网身份信息已变化，但本条事件未携带可解析的子网编号；"
+                "已保留原始事件，需人工核实具体子网后再判断变更内容"
+            )
+            event["details"] = details
+            event["enrichment_status"] = "complete"
+            event["last_enriched_at"] = now_iso()
+            return event
+        # 拿兜底到的 netuid 重跑标准身份核验，产出真正的字段差异。
+        event["netuid"] = int(netuid)
+        parent_hash = ""
+        try:
+            header = _result(substrate.rpc_request("chain_getHeader", [block_hash]))
+            parent_hash = str(header.get("parentHash", ""))
+        except Exception as exc:
+            LOG.warning("Header lookup for identity fallback failed: %s", exc)
+        enriched = self.enrich_identity(dict(event), parent_hash, substrate)
+        enriched.setdefault("netuid", int(netuid))
+        return enriched
 
     def process_block(self, height: int) -> list[dict[str, Any]]:
         return self._persist_block(self._fetch_block(height))
@@ -1193,6 +1336,167 @@ class ChainCollector:
             "updated_at": now_iso(),
             "state": "connected",
         })
+
+    def _ensure_lifecycle_backfill(self) -> None:
+        """一次性回填身份核验停滞与冷键交换发起漏报（版本化状态避免重复）。"""
+        state = self.store.get_cursor(LIFECYCLE_BACKFILL_STATE) or {}
+        if int(state.get("version") or 0) >= LIFECYCLE_BACKFILL_VERSION:
+            return
+        identity_repaired = 0
+        swaps_created = 0
+        try:
+            identity_repaired = self.backfill_pending_identity_events()
+        except Exception as exc:
+            LOG.warning("Pending identity backfill failed: %s", exc)
+        try:
+            swaps_created = self.backfill_announced_swaps()
+        except Exception as exc:
+            LOG.warning("Announced swaps backfill failed: %s", exc)
+        self.store.set_collector_state(LIFECYCLE_BACKFILL_STATE, {
+            "version": LIFECYCLE_BACKFILL_VERSION,
+            "identity_repaired": identity_repaired,
+            "swaps_created": swaps_created,
+            "updated_at": now_iso(),
+        })
+        LOG.info("Lifecycle backfill done: identity=%d swaps=%d",
+                 identity_repaired, swaps_created)
+
+    def backfill_pending_identity_events(self) -> int:
+        """重新启动时把卡在“正在核验”的身份事件重新补全并推送结论。"""
+        repaired = 0
+        substrate = self._worker_substrate()
+        for event in self.store.pending_identity_events(self.network):
+            try:
+                block_hash = str(event.get("block_hash") or "")
+                if event.get("netuid") is None:
+                    enriched = self.enrich_identity_without_netuid(dict(event), block_hash, substrate)
+                else:
+                    parent_hash = ""
+                    if block_hash:
+                        header = _result(substrate.rpc_request("chain_getHeader", [block_hash]))
+                        parent_hash = str(header.get("parentHash", ""))
+                    enriched = self.enrich_identity(dict(event), parent_hash, substrate)
+                patch = {
+                    "summary": enriched.get("summary", event.get("summary")),
+                    "details": enriched.get("details", event.get("details")),
+                    "netuid": enriched.get("netuid", event.get("netuid")),
+                    "enrichment_status": enriched.get("enrichment_status", "complete"),
+                    "last_enriched_at": now_iso(),
+                }
+                updated = self.store.update_event(event["event_id"], "enriched", patch)
+                if updated:
+                    self.publish(updated, "enriched")
+                    repaired += 1
+            except Exception as exc:
+                LOG.warning("Identity backfill failed for %s: %s", event.get("event_id"), exc)
+        return repaired
+
+    def backfill_announced_swaps(self) -> int:
+        """从链上 ColdkeySwapAnnouncements 回填未推送的“冷键交换发起”事件。
+
+        历史发起事件可能发生在规则缺失时期而从未入库；直接读取链上当前待执行
+        公告可以补齐 SN10 这类“已发起、等待执行”的事件并推送。
+        """
+        created = 0
+        substrate = self._worker_substrate()
+        try:
+            announcements = substrate.query_map(
+                module="SubtensorModule", storage_function=COLDKEY_SWAP_STORAGE,
+            )
+        except Exception as exc:
+            LOG.warning("Coldkey swap announcements backfill failed: %s", exc)
+            return 0
+        watched = self.store.list_watched_addresses(self.network)
+        for key, value in announcements or []:
+            actor_raw = _json_value(getattr(key, "value", key))
+            payload = _json_value(value)
+            exec_block = None
+            new_hash = ""
+            if isinstance(payload, (list, tuple)) and len(payload) >= 1:
+                exec_block = _number(payload[0])
+                if len(payload) >= 2:
+                    new_hash = str(payload[1] or "")
+            elif isinstance(payload, dict):
+                exec_block = _number(payload.get("execution_block") or payload.get("block"))
+                new_hash = str(payload.get("new_coldkey_hash") or "")
+            actor = str(actor_raw or "")
+            if not actor or exec_block is None:
+                continue
+            # 只回填项目方/已监控冷键，避免把全网普通用户公告灌入事件流。
+            relevant = [
+                item for item in watched
+                if _account_equal(item.get("address"), actor)
+            ]
+            if not relevant:
+                continue
+            raw_id = f"{self.network}:coldkey-swap-announced:{actor}:{exec_block}"
+            if self.store.coldkey_swap_event_exists(self.network, raw_id):
+                continue
+            netuids, source = self._coldkey_netuids(substrate, "", [actor])
+            netuid = netuids[0] if len(netuids) == 1 else None
+            subnet_text = (
+                "、".join(f"SN{n}" for n in netuids) if netuids else IDENTITY_NETUID_UNRESOLVED
+            )
+            summary = (
+                f"{subnet_text} 项目方冷键交换已发起：{mask_address(actor)}，"
+                f"预计执行区块 {exec_block}"
+            )
+            if new_hash:
+                summary += f"，目标冷键哈希 {new_hash[:12]}…"
+            raw = {
+                "raw_id": raw_id,
+                "network": self.network,
+                "height": int(exec_block),
+                "block_hash": "",
+                "event_index": 0,
+                "module": "SubtensorModule",
+                "event_name": "ColdkeySwapAnnounced",
+                "raw": {
+                    "height": int(exec_block),
+                    "block_hash": "",
+                    "module": "SubtensorModule",
+                    "event_name": "ColdkeySwapAnnounced",
+                    "attributes": {"who": actor, "new_coldkey_hash": new_hash},
+                    "value": {},
+                },
+            }
+            event_at = now_iso()
+            event = {
+                "event_id": hashlib.sha256(raw_id.encode("utf-8")).hexdigest(),
+                "network": self.network,
+                "netuid": netuid,
+                "event_type": "冷键交换",
+                "event_name": "SubtensorModule.ColdkeySwapAnnounced",
+                "source": "chain",
+                "source_url": "",
+                "event_at": event_at,
+                "summary": summary,
+                "details": {
+                    "fields": {"who": actor, "new_coldkey_hash": new_hash},
+                    "rule_id": "coldkey_swap_announced",
+                    "affected_subnets": netuids,
+                    "execution_block": exec_block,
+                    "coldkey_swap_announcement": {
+                        "actor": actor, "new_coldkey_hash": new_hash,
+                    },
+                    "lookup": source,
+                    "backfilled": True,
+                },
+                "raw_data": raw["raw"],
+                "block_number": int(exec_block),
+                "block_hash": "",
+                "event_index": 0,
+                "chain_status": "observed",
+                "enrichment_status": "complete",
+                "confidence": "high",
+            }
+            created_events = self.store.insert_synthetic_chain_events(
+                self.network, int(exec_block), "", event_at, [raw], [event],
+            )
+            for created_event in created_events:
+                self.publish(created_event, "discovered")
+                created += 1
+        return created
 
     def poll_once(self) -> dict[str, Any]:
         best = self.rpc("chain_getHeader", [])
@@ -1324,6 +1628,7 @@ class ChainCollector:
                 if self.substrate is None:
                     self.connect()
                 self._ensure_event_parser_backfill()
+                self._ensure_lifecycle_backfill()
                 if time.monotonic() - self.last_trading_sync >= 5:
                     self.start_trading_sync(None)
                 self.poll_once()

@@ -3327,8 +3327,11 @@ class LinkService:
             "last_archived": state.get("archived") or [],
         }
 
-    def auto_sync_subnet_owners(self, *, min_interval_minutes: int = 7 * 24 * 60) -> dict[str, Any]:
-        """每周自动同步项目方地址；失败写状态但不影响服务。"""
+    def auto_sync_subnet_owners(self, *, min_interval_minutes: int = 24 * 60) -> dict[str, Any]:
+        """每天自动同步项目方地址；失败写状态但不影响服务。
+
+        1.0.32 起默认周期由 7 天缩短为 1 天，让链上 owner 变更更快进入地址库。
+        """
 
         state = settings_store.load_subnet_owner_sync_state()
         last = str(state.get("attempted_at") or "")

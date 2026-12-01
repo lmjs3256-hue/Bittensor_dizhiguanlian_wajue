@@ -97,6 +97,59 @@
       "enrichment": "none"
     },
     {
+      "id": "coldkey_swap_announced",
+      "category": "冷键交换",
+      "module": "SubtensorModule",
+      "event_name": "ColdkeySwapAnnounced",
+      "netuid_index": null,
+      "field_indices": {
+        "who": 0,
+        "new_coldkey_hash": 1
+      },
+      "summary_template": "项目方冷键交换已发起，正在定位关联子网",
+      "confidence": "high",
+      "enrichment": "coldkey_swap_announced_netuids"
+    },
+    {
+      "id": "coldkey_swap_reset",
+      "category": "冷键交换",
+      "module": "SubtensorModule",
+      "event_name": "ColdkeySwapReset",
+      "netuid_index": null,
+      "field_indices": {
+        "who": 0
+      },
+      "summary_template": "冷键交换发起已重置，正在定位关联子网",
+      "confidence": "high",
+      "enrichment": "coldkey_swap_announced_netuids"
+    },
+    {
+      "id": "coldkey_swap_disputed",
+      "category": "冷键交换",
+      "module": "SubtensorModule",
+      "event_name": "ColdkeySwapDisputed",
+      "netuid_index": null,
+      "field_indices": {
+        "coldkey": 0
+      },
+      "summary_template": "冷键交换发起存在争议，正在定位关联子网",
+      "confidence": "high",
+      "enrichment": "coldkey_swap_announced_netuids"
+    },
+    {
+      "id": "coldkey_swap_cleared",
+      "category": "冷键交换",
+      "module": "SubtensorModule",
+      "event_name": "ColdkeySwapCleared",
+      "netuid_index": null,
+      "field_indices": {
+        "who": 0
+      },
+      "summary_template": "冷键交换发起已清除，正在定位关联子网",
+      "confidence": "high",
+      "enrichment": "coldkey_swap_announced_netuids"
+    },
+    {
       "id": "coldkey_swapped",
       "category": "冷键交换",
       "module": "SubtensorModule",
@@ -218,6 +271,46 @@
       "description": "SubnetOwnerChanged：子网所有者账户发生变化",
       "summary": "SN{netuid} 子网所有者已变更",
       "completed_summary": "SN{netuid} 子网所有者变更已确认（模拟）",
+      "supports_completion": true
+    },
+    {
+      "id": "coldkey_swap_announced",
+      "label": "子网冷键交换发起",
+      "event_type": "冷键交换",
+      "event_name": "SubtensorModule.ColdkeySwapAnnounced",
+      "description": "ColdkeySwapAnnounced：项目方冷键交换已发起并进入安全等待期；系统按发起方冷键定位关联子网",
+      "summary": "SN{netuid} 项目方冷键交换已发起，正在确认关联子网",
+      "completed_summary": "SN{netuid} 项目方冷键交换已发起：等待执行（模拟）",
+      "supports_completion": true
+    },
+    {
+      "id": "coldkey_swap_reset",
+      "label": "子网冷键交换发起重置",
+      "event_type": "冷键交换",
+      "event_name": "SubtensorModule.ColdkeySwapReset",
+      "description": "ColdkeySwapReset：已发起的冷键交换被重置",
+      "summary": "SN{netuid} 冷键交换发起已重置，正在确认关联子网",
+      "completed_summary": "SN{netuid} 冷键交换发起已重置（模拟）",
+      "supports_completion": true
+    },
+    {
+      "id": "coldkey_swap_disputed",
+      "label": "子网冷键交换发起争议",
+      "event_type": "冷键交换",
+      "event_name": "SubtensorModule.ColdkeySwapDisputed",
+      "description": "ColdkeySwapDisputed：已发起的冷键交换被争议冻结",
+      "summary": "SN{netuid} 冷键交换发起存在争议，正在确认关联子网",
+      "completed_summary": "SN{netuid} 冷键交换发起存在争议（模拟）",
+      "supports_completion": true
+    },
+    {
+      "id": "coldkey_swap_cleared",
+      "label": "子网冷键交换发起清除",
+      "event_type": "冷键交换",
+      "event_name": "SubtensorModule.ColdkeySwapCleared",
+      "description": "ColdkeySwapCleared：已发起的冷键交换被清除",
+      "summary": "SN{netuid} 冷键交换发起已清除，正在确认关联子网",
+      "completed_summary": "SN{netuid} 冷键交换发起已清除（模拟）",
       "supports_completion": true
     },
     {
