@@ -320,7 +320,7 @@
       "event_name": "SubtensorModule.ColdkeySwapped",
       "description": "ColdkeySwapped：冷键交换完成；系统根据新旧冷键定位关联子网",
       "summary": "SN{netuid} 子网冷键交换，正在确认关联关系",
-      "completed_summary": "SN{netuid} 子网冷键交换：旧冷键 → 新冷键（模拟）",
+      "completed_summary": "SN{netuid} 子网冷键交换：旧冷钥 → 目标冷钥（模拟）",
       "supports_completion": true
     },
     {
@@ -371,6 +371,16 @@
       "description": "SubnetEmissionEnabled：模拟子网排放开关从开启变为关闭，验证事件流推送",
       "summary": "SN{netuid} 已关闭子网排放（模拟）",
       "completed_summary": "SN{netuid} 排放关闭测试已完成确认",
+      "supports_completion": false
+    },
+    {
+      "id": "subnet_emission_weights_changed",
+      "label": "子网排放比例调整",
+      "event_type": "排放比例调整",
+      "event_name": "SubtensorModule.SubnetEmissionWeightsSet",
+      "description": "SubnetEmissionWeightsSet：模拟 owner / validators / miners 排放比例调整，推送变更前后对比",
+      "summary": "SN{netuid} Emission split changed：owner 33% → 20% · validators 15% → 47% · miners 52% → 33%（模拟）",
+      "completed_summary": "SN{netuid} 排放比例调整测试已完成确认",
       "supports_completion": false
     },
     {

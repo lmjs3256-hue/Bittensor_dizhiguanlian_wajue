@@ -1,5 +1,27 @@
 # 变更记录
 
+## 1.0.33 · 新增子网排放比例调整推送 · 2026-12-02
+
+### 现象与根因
+
+用户要求新增类似 `Emission split changed` 的推送。链上 `SubtensorModule.SubnetEmissionWeightsSet { netuid, weights }` 只给变更后的权重，不给旧值；直接监听该事件无法生成“旧 → 新”对比。
+
+### 改动
+
+- `chain.py` 新增 `SubnetEmissionWeights` 五槽 u64 解码（槽位顺序 `[burn, recycle, owner, validator, miner]`，`u64::MAX` = 100%），在现有 5 秒巡检里与交易开关、排放开关一起读取。
+- `storage.py` 的 `subnet_trading_state` 新增 `emission_weights_json` / `emission_weights_observed_at` 列及迁移，保存上一次权重快照作为旧值；首次观察只建基线不推送。
+- 比例变化时生成“排放比例调整”事件并实时推送，摘要 `SN72 Emission split changed：owner 33% → 20% · validators 15% → 47% · miners 52% → 33%`，SN 编号在最前；burn / recycle 变化追加末尾，详情保留完整五槽权重。
+- `event_rules.json` 模拟信号目录新增“子网排放比例调整”，前端模拟面板动态读取即可使用。该事件由状态差分生成，不加入链上 `rules`，避免与 `SubnetEmissionWeightsSet` 重复推送。
+- 冷键交换摘要统一显示旧冷钥与目标冷钥：完成事件给出两个掩码地址；发起阶段链上只登记目标哈希（明文地址要完成时才上链），哈希也改为头4+尾4掩码，不再截取前 12 位。模拟信号文案同步改为“旧冷钥 → 目标冷钥”。
+- 2026-12-02 直连 Finney RPC 读取 SN72 真实存储值验证：解码为 owner 20% / validators 47% / miners 33%，与用户给出的目标格式一致。
+
+### 验证
+
+- 新增 `tests/test_emission_weights.py`（7 条）：真实链上值解码、百分比换算、用户示例摘要、burn/recycle 附加、非法值、模拟信号登记、状态差分首次建基线/变化才推送/重复幂等、权重快照落库回读。
+- 新增 `test_summary_shows_masked_old_and_target_coldkeys` 锁定冷键交换摘要的旧/目标标签与头4+尾4掩码，完整地址不得出现在摘要里。
+- 扩展 `test_emission_simulation_signals` 覆盖新模拟信号（契约扩展同步更新旧断言）。
+- 全量 pytest **876 passed**（1.0.32 基线 868，净增 8）。
+
 ## 1.0.32 · 补齐冷键交换生命周期推送与身份核验闭环 · 2026-12-01
 
 ### 现象与根因

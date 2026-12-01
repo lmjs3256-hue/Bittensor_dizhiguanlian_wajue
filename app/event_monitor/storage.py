@@ -223,6 +223,8 @@ class Store:
                     observed_at TEXT NOT NULL,
                     emission_enabled INTEGER,
                     emission_observed_at TEXT,
+                    emission_weights_json TEXT,
+                    emission_weights_observed_at TEXT,
                     PRIMARY KEY(network, netuid)
                 );
                 CREATE TABLE IF NOT EXISTS subnet_profiles (
@@ -297,6 +299,18 @@ class Store:
             if "emission_observed_at" not in columns:
                 db.execute(
                     "ALTER TABLE subnet_trading_state ADD COLUMN emission_observed_at TEXT"
+                )
+            columns = {
+                row["name"]
+                for row in db.execute("PRAGMA table_info(subnet_trading_state)").fetchall()
+            }
+            if "emission_weights_json" not in columns:
+                db.execute(
+                    "ALTER TABLE subnet_trading_state ADD COLUMN emission_weights_json TEXT"
+                )
+            if "emission_weights_observed_at" not in columns:
+                db.execute(
+                    "ALTER TABLE subnet_trading_state ADD COLUMN emission_weights_observed_at TEXT"
                 )
             profile_columns = {
                 row["name"]
@@ -864,14 +878,17 @@ class Store:
                           registration_block: int | None, block_hash: str,
                           block_number: int | None,
                           state_source: str = "subtoken_enabled",
-                          emission_enabled: bool | None = None) -> dict[str, Any]:
+                          emission_enabled: bool | None = None,
+                          emission_weights: list[int] | None = None) -> dict[str, Any]:
         stamp = now_iso()
         emission_stamp = stamp if emission_enabled is not None else None
+        weights_stamp = stamp if emission_weights is not None else None
+        weights_json = json.dumps(emission_weights) if emission_weights is not None else None
         with self.connect() as db:
             db.execute(
                 """INSERT INTO subnet_trading_state
-                   (network,netuid,enabled,state_source,registration_block,block_hash,block_number,observed_at,emission_enabled,emission_observed_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?)
+                   (network,netuid,enabled,state_source,registration_block,block_hash,block_number,observed_at,emission_enabled,emission_observed_at,emission_weights_json,emission_weights_observed_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(network,netuid) DO UPDATE SET
                      enabled=excluded.enabled,
                      state_source=excluded.state_source,
@@ -880,10 +897,12 @@ class Store:
                      block_number=excluded.block_number,
                      observed_at=excluded.observed_at,
                      emission_enabled=COALESCE(excluded.emission_enabled,subnet_trading_state.emission_enabled),
-                     emission_observed_at=COALESCE(excluded.emission_observed_at,subnet_trading_state.emission_observed_at)""",
+                     emission_observed_at=COALESCE(excluded.emission_observed_at,subnet_trading_state.emission_observed_at),
+                     emission_weights_json=COALESCE(excluded.emission_weights_json,subnet_trading_state.emission_weights_json),
+                     emission_weights_observed_at=COALESCE(excluded.emission_weights_observed_at,subnet_trading_state.emission_weights_observed_at)""",
                 (network, netuid, int(enabled), state_source, registration_block, block_hash,
                  block_number, stamp, None if emission_enabled is None else int(emission_enabled),
-                 emission_stamp),
+                 emission_stamp, weights_json, weights_stamp),
             )
             row = db.execute(
                 "SELECT * FROM subnet_trading_state WHERE network=? AND netuid=?",
@@ -905,28 +924,46 @@ class Store:
                     bool(item["emission_enabled"])
                     if item["emission_enabled"] is not None else None
                 )
+            item["emission_weights"] = None
+            if item.get("emission_weights_json"):
+                try:
+                    parsed = json.loads(item["emission_weights_json"])
+                    if isinstance(parsed, list) and len(parsed) == 5:
+                        item["emission_weights"] = [int(value) for value in parsed]
+                except (TypeError, ValueError):
+                    pass
             return item
 
     def list_trading_states(self, network: str) -> list[dict[str, Any]]:
         with self.connect() as db:
             rows = db.execute(
                 """SELECT network,netuid,enabled,state_source,registration_block,block_hash,
-                          block_number,observed_at,emission_enabled,emission_observed_at
+                          block_number,observed_at,emission_enabled,emission_observed_at,
+                          emission_weights_json,emission_weights_observed_at
                    FROM subnet_trading_state WHERE network=?
                    ORDER BY registration_block DESC NULLS LAST,netuid DESC""",
                 (network,),
             ).fetchall()
-            return [
-                {
+            result = []
+            for row in rows:
+                item = {
                     **dict(row),
                     "enabled": bool(row["enabled"]),
                     "emission_enabled": (
                         bool(row["emission_enabled"])
                         if row["emission_enabled"] is not None else None
                     ),
+                    "emission_weights": None,
                 }
-                for row in rows
-            ]
+                if item.get("emission_weights_json"):
+                    try:
+                        parsed = json.loads(item["emission_weights_json"])
+                        if isinstance(parsed, list) and len(parsed) == 5:
+                            item["emission_weights"] = [int(value) for value in parsed]
+                    except (TypeError, ValueError):
+                        pass
+                result.append(item)
+            return result
 
     def ensure_subnet_profile(self, network: str, netuid: int) -> None:
         with self.connect() as db:

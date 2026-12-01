@@ -1,11 +1,22 @@
 {
   "product": {
     "name": "Wallet Link · 事件监控",
-    "version": "1.0.32",
-    "released_at": "2026-12-01",
+    "version": "1.0.33",
+    "released_at": "2026-12-02",
     "status": "合并稳定版"
   },
   "releases": [
+    {
+      "version": "1.0.33",
+      "date": "2026-12-02",
+      "title": "新增子网排放比例调整推送",
+      "changes": [
+        "每 5 秒读取链上 SubnetEmissionWeights 五槽权重，换算成 owner / validators / miners 百分比。",
+        "比例变化时推送 Emission split changed 事件，摘要带 SN 编号和变更前后对比。",
+        "模拟信号目录新增“子网排放比例调整”，可测试筛选与实时推送。",
+        "冷键交换摘要明确显示旧冷钥与目标冷钥，地址一律头4+尾4掩码；发起阶段只有目标哈希时也按同一掩码展示。"
+      ]
+    },
     {
       "version": "1.0.32",
       "date": "2026-12-01",

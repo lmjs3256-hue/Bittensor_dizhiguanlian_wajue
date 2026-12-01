@@ -42,6 +42,48 @@ COLDKEY_SWAP_STORAGE = "ColdkeySwapAnnouncements"
 IDENTITY_NETUID_UNRESOLVED = "SN待核实"
 LIFECYCLE_BACKFILL_STATE = "chain:lifecycle-backfill:v1"
 LIFECYCLE_BACKFILL_VERSION = 1
+# SubtensorModule.SubnetEmissionWeights 是固定五槽 u64 向量：
+# [burn, recycle, owner, validator, miner]，u64::MAX 表示 100%。
+EMISSION_WEIGHT_ONE = (1 << 64) - 1
+EMISSION_WEIGHT_SLOTS = ("burn", "recycle", "owner", "validator", "miner")
+EMISSION_SPLIT_LABELS = ((2, "owner"), (3, "validators"), (4, "miners"))
+
+
+def _decode_emission_weights(value: str | None) -> list[int] | None:
+    """解码 SubnetEmissionWeights 的 SCALE 编码值，失败返回 None。"""
+    if not value:
+        return None
+    try:
+        raw = bytes.fromhex(str(value).removeprefix("0x"))
+        length, offset = _decode_compact(raw, 0)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if length < len(EMISSION_WEIGHT_SLOTS) or offset + length * 8 > len(raw):
+        return None
+    try:
+        return [int(item) for item in struct.unpack_from(f"<{length}Q", raw, offset)]
+    except struct.error:
+        return None
+
+
+def _emission_weight_percent(weight: int) -> int:
+    return round(int(weight) / EMISSION_WEIGHT_ONE * 100)
+
+
+def _emission_split_summary(netuid: int, previous: list[int], current: list[int]) -> str:
+    """生成 Emission split changed 摘要，始终把 SN 编号放在最前面。"""
+    parts = [
+        f"{label} {_emission_weight_percent(previous[index])}% → "
+        f"{_emission_weight_percent(current[index])}%"
+        for index, label in EMISSION_SPLIT_LABELS
+    ]
+    for index, label in ((0, "burn"), (1, "recycle")):
+        if _emission_weight_percent(previous[index]) != _emission_weight_percent(current[index]):
+            parts.append(
+                f"{label} {_emission_weight_percent(previous[index])}% → "
+                f"{_emission_weight_percent(current[index])}%"
+            )
+    return f"SN{netuid} Emission split changed：" + " · ".join(parts)
 
 
 def _json_value(value: Any) -> Any:
@@ -574,6 +616,7 @@ class ChainCollector:
                     block_hash=record["block_hash"],
                     block_number=height,
                     emission_enabled=record.get("emission_enabled"),
+                    emission_weights=record.get("emission_weights"),
                 )
                 if (
                     int(record["netuid"]) not in disabled_netuids
@@ -590,6 +633,16 @@ class ChainCollector:
                         and bool(previous_emission) != bool(current_emission)
                     ):
                         self._emit_emission_change(record, previous, height)
+                    # 排放比例调整：新值来自链上 SubnetEmissionWeights，旧值来自本地快照。
+                    # 只有两侧都拿到五槽权重且确实变化时才推送，首次观察只建立基线。
+                    previous_weights = previous.get("emission_weights") if previous else None
+                    current_weights = record.get("emission_weights")
+                    if (
+                        previous_weights
+                        and current_weights
+                        and previous_weights != current_weights
+                    ):
+                        self._emit_emission_weights_change(record, previous, height)
             self.store.reconcile_subnet_profiles(self.network, current_netuids)
             self.last_trading_sync = time.monotonic()
             self.store.resolve_alerts("chain_trading")
@@ -631,6 +684,59 @@ class ChainCollector:
                 "detection_method": "state_diff",
                 "detected_at_block": height,
                 "previous_observed_at": previous.get("emission_observed_at"),
+            },
+            "raw_data": {"record": record, "previous": previous},
+            "block_number": height,
+            "block_hash": record["block_hash"],
+            "event_index": None,
+            "chain_status": "observed",
+            "enrichment_status": "complete",
+            "confidence": "high",
+        }
+        stored, created = self.store.create_event(event)
+        if created:
+            self.publish(stored, "discovered")
+
+    def _emit_emission_weights_change(self, record: dict[str, Any], previous: dict[str, Any],
+                                      height: int) -> None:
+        """把链上 SubnetEmissionWeights 的旧/新五槽权重转成一条排放比例调整推送。"""
+        netuid = int(record["netuid"])
+        current = record["emission_weights"]
+        old = previous["emission_weights"]
+
+        def percentage_map(weights: list[int]) -> dict[str, int]:
+            return {
+                label: _emission_weight_percent(weights[index])
+                for index, label in EMISSION_SPLIT_LABELS
+            }
+
+        event_id = hashlib.sha256(
+            f"{self.network}:emission-weights:{netuid}:{record['block_hash']}:"
+            f"{','.join(str(value) for value in current)}".encode()
+        ).hexdigest()
+        event = {
+            "event_id": event_id,
+            "network": self.network,
+            "netuid": netuid,
+            "event_type": "排放比例调整",
+            "event_name": "SubtensorModule.SubnetEmissionWeightsSet",
+            "source": "chain",
+            "source_url": (
+                "https://polkadot.js.org/apps/"
+                "?rpc=wss%3A%2F%2Fentrypoint-finney.opentensor.ai%3A443"
+                f"#/explorer/query/{record['block_hash']}"
+            ),
+            "event_at": now_iso(),
+            "summary": _emission_split_summary(netuid, old, current),
+            "details": {
+                "field": "SubnetEmissionWeights",
+                "previous_weights": old,
+                "current_weights": current,
+                "previous_split": percentage_map(old),
+                "current_split": percentage_map(current),
+                "detection_method": "state_diff",
+                "detected_at_block": height,
+                "previous_observed_at": previous.get("emission_weights_observed_at"),
             },
             "raw_data": {"record": record, "previous": previous},
             "block_number": height,
@@ -1078,13 +1184,13 @@ class ChainCollector:
         if netuids:
             subnet_text = "、".join(f"SN{netuid}" for netuid in netuids)
             summary = (
-                f"{subnet_text} 子网冷键交换："
-                f"{mask_address(old_coldkey)} → {mask_address(new_coldkey)}"
+                f"{subnet_text} 子网冷键交换：旧冷钥 {mask_address(old_coldkey)} → "
+                f"目标冷钥 {mask_address(new_coldkey)}"
             )
         else:
             summary = (
-                f"SN未定位 检测到冷键交换：{mask_address(old_coldkey)} → "
-                f"{mask_address(new_coldkey)}；未定位到已登记子网所有权"
+                f"SN未定位 检测到冷键交换：旧冷钥 {mask_address(old_coldkey)} → "
+                f"目标冷钥 {mask_address(new_coldkey)}；未定位到已登记子网所有权"
             )
         details = dict(event.get("details") or {})
         details.update({
@@ -1171,12 +1277,14 @@ class ChainCollector:
                 "coldkey_swap_disputed": "冷键交换发起存在争议",
                 "coldkey_swap_cleared": "冷键交换发起已清除",
             }.get(rule_id, "冷键交换状态变化")
-            summary = f"{subnet_text} {action}：{mask_address(actor)}"
+            summary = f"{subnet_text} {action}：旧冷钥 {mask_address(actor)}"
             if new_hash:
-                summary += f"，目标冷键哈希 {new_hash[:12]}…"
+                # 发起阶段链上只登记新冷钥哈希，明文地址要到完成事件才上链；
+                # 哈希同样按统一的头4+尾4掩码展示，不暴露完整串。
+                summary += f"，目标冷钥哈希 {mask_address(new_hash)}"
         else:
             summary = (
-                f"SN待核实 冷键交换状态变化：{mask_address(actor)}；"
+                f"SN待核实 冷键交换状态变化：旧冷钥 {mask_address(actor)}；"
                 "未在链上 SubnetOwner 或本地项目方库中定位到关联子网，需人工核实"
             )
         return {
@@ -1438,11 +1546,11 @@ class ChainCollector:
                 "、".join(f"SN{n}" for n in netuids) if netuids else IDENTITY_NETUID_UNRESOLVED
             )
             summary = (
-                f"{subnet_text} 项目方冷键交换已发起：{mask_address(actor)}，"
+                f"{subnet_text} 项目方冷键交换已发起：旧冷钥 {mask_address(actor)}，"
                 f"预计执行区块 {exec_block}"
             )
             if new_hash:
-                summary += f"，目标冷键哈希 {new_hash[:12]}…"
+                summary += f"，目标冷钥哈希 {mask_address(new_hash)}"
             raw = {
                 "raw_id": raw_id,
                 "network": self.network,
@@ -1897,6 +2005,7 @@ def _scan_trading_states_http(url: str, block_hash: str | None) -> tuple[list[di
 
     trading_flags = read_map("SubtokenEnabled")
     emission_flags = read_map("SubnetEmissionEnabled")
+    emission_weight_values = read_map("SubnetEmissionWeights")
     registered = read_map("NetworkRegisteredAt")
     records = []
     for netuid, raw_registration in registered.items():
@@ -1915,6 +2024,7 @@ def _scan_trading_states_http(url: str, block_hash: str | None) -> tuple[list[di
             "netuid": netuid,
             "enabled": bool(raw and raw[0]),
             "emission_enabled": bool(emission_raw and emission_raw[0]),
+            "emission_weights": _decode_emission_weights(emission_weight_values.get(netuid)),
             "registration_block": registration_block,
             "block_hash": block_hash,
         })

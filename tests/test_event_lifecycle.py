@@ -137,6 +137,44 @@ class ColdkeySwapLifecycleTests(unittest.TestCase):
             self.assertEqual(enriched["netuid"], 34)
             self.assertIn("SN34", enriched["summary"])
 
+    def test_summary_shows_masked_old_and_target_coldkeys(self) -> None:
+        """1.0.33：冷键更换必须同时显示旧冷钥与目标冷钥，且一律头4+尾4掩码。"""
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(Path(folder) / "events.db")
+            collector = self._collector(store)
+            old = "5HK5714cfComgoVg9UfQswQHad6wJV4RnGvp6PQvTkLUUFt5"
+            new = "5Dz3KtBgvqgDxFsJkfeMj6QdpDL2QfZsuZ75mcJy3xYoN24U"
+            substrate = _FakeSubstrate(owners=[(_Value(10), _Value(old))])
+            event = {
+                "event_id": "masked", "netuid": 10, "block_hash": "0x" + "f" * 64,
+                "details": {
+                    "rule_id": "coldkey_swapped",
+                    "fields": {"old_coldkey": old, "new_coldkey": new},
+                },
+            }
+            enriched = collector.enrich_coldkey_swap(dict(event), event["block_hash"], substrate)
+            summary = enriched["summary"]
+            self.assertIn("旧冷钥 5HK5…UFt5", summary)
+            self.assertIn("目标冷钥 5Dz3…N24U", summary)
+            self.assertNotIn(old, summary)
+            self.assertNotIn(new, summary)
+
+            # 发起阶段链上只有新冷钥哈希，明文地址尚未上链；哈希同样头4+尾4显示。
+            announce_event = {
+                "event_id": "masked-announce", "netuid": 10, "block_hash": "0x" + "f" * 64,
+                "details": {
+                    "rule_id": "coldkey_swap_announced",
+                    "fields": {"who": old, "new_coldkey_hash": "0x1234567890abcdef"},
+                },
+            }
+            enriched = collector.enrich_coldkey_swap_announcement(
+                dict(announce_event), announce_event["block_hash"], substrate,
+            )
+            summary = enriched["summary"]
+            self.assertIn("旧冷钥 5HK5…UFt5", summary)
+            self.assertIn("目标冷钥哈希 0x12…cdef", summary)
+            self.assertNotIn("0x1234567890abcdef", summary)
+
 
 class IdentityEnrichmentTests(unittest.TestCase):
     def setUp(self) -> None:
