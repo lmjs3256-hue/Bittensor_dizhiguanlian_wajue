@@ -665,6 +665,47 @@ class Store:
             ).fetchone()
             return row is not None
 
+    def latest_announced_target(self, network: str, actor: str) -> str | None:
+        """取同一冷键最近一次公告事件里的明文目标冷钥。
+
+        重置/争议/清除事件的 extrinsic 不带新冷钥，需要从最初公告事件的补全详情回查。
+        """
+        if not actor:
+            return None
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT details_json FROM events
+                   WHERE network=? AND event_name LIKE '%ColdkeySwapAnnounced%'
+                   ORDER BY block_number DESC LIMIT 200""",
+                (network,),
+            ).fetchall()
+        for row in rows:
+            try:
+                details = json.loads(row["details_json"])
+            except (TypeError, ValueError):
+                continue
+            announcement = details.get("coldkey_swap_announcement") or {}
+            fields = details.get("fields") or {}
+            who = str(announcement.get("actor") or fields.get("who") or "")
+            if who != actor and str(fields.get("coldkey") or "") != actor:
+                continue
+            target = str(announcement.get("new_coldkey") or fields.get("new_coldkey") or "")
+            if target:
+                return target
+        return None
+
+    def announced_swap_events_without_target(self, network: str) -> list[dict[str, Any]]:
+        """列出仍只显示哈希、缺明文目标冷钥的公告事件，供一次性修复。"""
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT * FROM events
+                   WHERE network=? AND event_name LIKE '%ColdkeySwapAnnounced%'
+                     AND details_json NOT LIKE '%"new_coldkey":%'
+                   ORDER BY block_number DESC""",
+                (network,),
+            ).fetchall()
+        return [self._decode_event(row) for row in rows]
+
     def insert_synthetic_chain_events(
         self, network: str, height: int, block_hash: str, event_at: str,
         raw_rows: list[dict[str, Any]], event_rows: list[dict[str, Any]],

@@ -38,6 +38,14 @@ COLDKEY_SWAP_ANNOUNCE_RULE_IDS = frozenset({
     "coldkey_swap_disputed", "coldkey_swap_cleared",
 })
 COLDKEY_SWAP_STORAGE = "ColdkeySwapAnnouncements"
+# 事件与存储只登记 new_coldkey_hash；明文目标冷钥在同区块的 extrinsic 调用参数里。
+# 必须读 extrinsic 才能像其他链上浏览器一样显示目标冷钥地址。
+COLDKEY_SWAP_ANNOUNCE_FUNCTIONS = frozenset({
+    "announce_coldkey_swap_v2", "announce_coldkey_swap", "schedule_swap_coldkey",
+})
+# 安全等待期约 5 天（12 秒/块 → 36000 块），用于历史回填时反推公告区块。
+COLDKEY_SWAP_ANNOUNCE_LEAD_BLOCKS = 36000
+COLDKEY_TARGET_REPAIR_STATE = "chain:coldkey-target-repair:v1"
 # 身份事件在部分 runtime 下事件属性无法解出 netuid，补全省略时的明确状态说明。
 IDENTITY_NETUID_UNRESOLVED = "SN待核实"
 LIFECYCLE_BACKFILL_STATE = "chain:lifecycle-backfill:v1"
@@ -110,6 +118,60 @@ def _result(response: Any) -> Any:
     if isinstance(response, dict) and "result" in response:
         return response["result"]
     return response
+
+
+def _extrinsic_call(extrinsic: Any) -> dict[str, Any]:
+    """兼容 GenericExtrinsic / 普通 dict / RPC result 包裹三种形态。"""
+    value = _result(extrinsic)
+    if not isinstance(value, dict):
+        value = getattr(value, "value", None)
+    if not isinstance(value, dict):
+        return {}
+    call = value.get("call")
+    return call if isinstance(call, dict) else value
+
+
+def announced_coldkey_from_block(
+    substrate: Any,
+    block_number: int | None,
+    *,
+    actor: str = "",
+    extrinsic_index: int | None = None,
+) -> str:
+    """从公告区块的 extrinsic 参数取明文新冷钥；事件本身只有哈希。
+
+    Bittensor 的 `ColdkeySwapAnnounced` 事件只带 `new_coldkey_hash`，但同一区块中
+    签名调用 `announce_coldkey_swap_v2` 的 `new_coldkey` 参数是明文 AccountId，
+    链上浏览器展示的目标地址就来自这里。取不到时返回空串，由调用方回退到哈希。
+    """
+    if not block_number:
+        return ""
+    try:
+        block = substrate.get_block(int(block_number))
+    except Exception as exc:
+        LOG.warning("Cannot read announcement block %s: %s", block_number, exc)
+        return ""
+    extrinsics = (block or {}).get("extrinsics") or []
+    ordered = extrinsics
+    if extrinsic_index is not None and 0 <= int(extrinsic_index) < len(extrinsics):
+        ordered = [extrinsics[int(extrinsic_index)], *extrinsics]
+    for extrinsic in ordered:
+        call = _extrinsic_call(extrinsic)
+        if str(call.get("call_module") or "") != "SubtensorModule":
+            continue
+        if str(call.get("call_function") or "") not in COLDKEY_SWAP_ANNOUNCE_FUNCTIONS:
+            continue
+        raw_value = getattr(extrinsic, "value", None)
+        signer = str(raw_value.get("address") or "") if isinstance(raw_value, dict) else ""
+        if actor and signer and not _account_equal(signer, actor):
+            continue
+        for arg in call.get("call_args") or []:
+            if not isinstance(arg, dict) or str(arg.get("name") or "") != "new_coldkey":
+                continue
+            candidate = _json_value(arg.get("value"))
+            if isinstance(candidate, str) and candidate.startswith("5"):
+                return candidate
+    return ""
 
 
 def _height(header: dict[str, Any]) -> int:
@@ -1259,16 +1321,33 @@ class ChainCollector:
         rule_id = str((event.get("details") or {}).get("rule_id") or "")
         actor = str(fields.get("who") or fields.get("coldkey") or "")
         new_hash = str(fields.get("new_coldkey_hash") or "")
-        netuids, source = self._coldkey_netuids(substrate, block_hash, [actor])
+        raw_value = (event.get("raw_data") or {}).get("value") or {}
+        extrinsic_index = _number(raw_value.get("extrinsic_idx"))
+        # 事件本身只有哈希；明文目标冷钥在同区块 announce_coldkey_swap_v2 的调用参数里。
+        new_coldkey = announced_coldkey_from_block(
+            substrate, event.get("block_number"), actor=actor,
+            extrinsic_index=extrinsic_index,
+        ) or str(fields.get("new_coldkey") or "")
+        if not new_coldkey and actor:
+            # 重置/争议/清除事件的 extrinsic 不带新冷钥，回查最初公告事件。
+            new_coldkey = str(self.store.latest_announced_target(self.network, actor) or "")
+        netuids, source = self._coldkey_netuids(
+            substrate, block_hash, [actor, new_coldkey],
+        )
         details = dict(event.get("details") or {})
         details.update({
             "affected_subnets": netuids,
             "coldkey_swap_announcement": {
                 "actor": actor,
+                "new_coldkey": new_coldkey,
                 "new_coldkey_hash": new_hash,
             },
             "lookup": source,
         })
+        target_text = (
+            f"目标冷钥 {mask_address(new_coldkey)}" if new_coldkey else
+            (f"目标冷钥哈希 {mask_address(new_hash)}，明文待核实" if new_hash else "目标冷钥待核实")
+        )
         if netuids:
             subnet_text = "、".join(f"SN{netuid}" for netuid in netuids)
             action = {
@@ -1277,14 +1356,15 @@ class ChainCollector:
                 "coldkey_swap_disputed": "冷键交换发起存在争议",
                 "coldkey_swap_cleared": "冷键交换发起已清除",
             }.get(rule_id, "冷键交换状态变化")
-            summary = f"{subnet_text} {action}：旧冷钥 {mask_address(actor)}"
-            if new_hash:
-                # 发起阶段链上只登记新冷钥哈希，明文地址要到完成事件才上链；
-                # 哈希同样按统一的头4+尾4掩码展示，不暴露完整串。
-                summary += f"，目标冷钥哈希 {mask_address(new_hash)}"
+            summary = (
+                f"{subnet_text} {action}：旧冷钥 {mask_address(actor)} → {target_text}"
+            )
+            execution_block = _number(details.get("execution_block"))
+            if execution_block:
+                summary += f"，预计执行区块 {execution_block}"
         else:
             summary = (
-                f"SN待核实 冷键交换状态变化：旧冷钥 {mask_address(actor)}；"
+                f"SN待核实 冷键交换状态变化：旧冷钥 {mask_address(actor)} → {target_text}；"
                 "未在链上 SubnetOwner 或本地项目方库中定位到关联子网，需人工核实"
             )
         return {
@@ -1468,6 +1548,18 @@ class ChainCollector:
         })
         LOG.info("Lifecycle backfill done: identity=%d swaps=%d",
                  identity_repaired, swaps_created)
+        # 独立版本号：即使上面的回填早已完成，升级后仍要修复历史消息里的哈希占位。
+        target_state = self.store.get_cursor(COLDKEY_TARGET_REPAIR_STATE) or {}
+        if int(target_state.get("version") or 0) < 1:
+            repaired = 0
+            try:
+                repaired = self.repair_announced_swap_targets()
+            except Exception as exc:
+                LOG.warning("Announced swap target repair failed: %s", exc)
+            self.store.set_collector_state(COLDKEY_TARGET_REPAIR_STATE, {
+                "version": 1, "repaired": repaired, "updated_at": now_iso(),
+            })
+            LOG.info("Announced swap target repair done: %d", repaired)
 
     def backfill_pending_identity_events(self) -> int:
         """重新启动时把卡在“正在核验”的身份事件重新补全并推送结论。"""
@@ -1540,17 +1632,22 @@ class ChainCollector:
             raw_id = f"{self.network}:coldkey-swap-announced:{actor}:{exec_block}"
             if self.store.coldkey_swap_event_exists(self.network, raw_id):
                 continue
-            netuids, source = self._coldkey_netuids(substrate, "", [actor])
+            # 存储只给执行块，公告块按 5 天安全期反推，再读该块的 extrinsic 拿明文目标冷钥。
+            announce_height = max(0, int(exec_block) - COLDKEY_SWAP_ANNOUNCE_LEAD_BLOCKS)
+            new_coldkey = announced_coldkey_from_block(substrate, announce_height, actor=actor)
+            netuids, source = self._coldkey_netuids(substrate, "", [actor, new_coldkey])
             netuid = netuids[0] if len(netuids) == 1 else None
             subnet_text = (
                 "、".join(f"SN{n}" for n in netuids) if netuids else IDENTITY_NETUID_UNRESOLVED
             )
-            summary = (
-                f"{subnet_text} 项目方冷键交换已发起：旧冷钥 {mask_address(actor)}，"
-                f"预计执行区块 {exec_block}"
+            target_text = (
+                f"目标冷钥 {mask_address(new_coldkey)}" if new_coldkey else
+                (f"目标冷钥哈希 {mask_address(new_hash)}，明文待核实" if new_hash else "目标冷钥待核实")
             )
-            if new_hash:
-                summary += f"，目标冷钥哈希 {mask_address(new_hash)}"
+            summary = (
+                f"{subnet_text} 项目方冷键交换已发起：旧冷钥 {mask_address(actor)} → "
+                f"{target_text}，预计执行区块 {exec_block}"
+            )
             raw = {
                 "raw_id": raw_id,
                 "network": self.network,
@@ -1564,7 +1661,10 @@ class ChainCollector:
                     "block_hash": "",
                     "module": "SubtensorModule",
                     "event_name": "ColdkeySwapAnnounced",
-                    "attributes": {"who": actor, "new_coldkey_hash": new_hash},
+                    "attributes": {
+                        "who": actor, "new_coldkey": new_coldkey,
+                        "new_coldkey_hash": new_hash,
+                    },
                     "value": {},
                 },
             }
@@ -1580,12 +1680,16 @@ class ChainCollector:
                 "event_at": event_at,
                 "summary": summary,
                 "details": {
-                    "fields": {"who": actor, "new_coldkey_hash": new_hash},
+                    "fields": {
+                        "who": actor, "new_coldkey": new_coldkey,
+                        "new_coldkey_hash": new_hash,
+                    },
                     "rule_id": "coldkey_swap_announced",
                     "affected_subnets": netuids,
                     "execution_block": exec_block,
                     "coldkey_swap_announcement": {
-                        "actor": actor, "new_coldkey_hash": new_hash,
+                        "actor": actor, "new_coldkey": new_coldkey,
+                        "new_coldkey_hash": new_hash,
                     },
                     "lookup": source,
                     "backfilled": True,
@@ -1605,6 +1709,63 @@ class ChainCollector:
                 self.publish(created_event, "discovered")
                 created += 1
         return created
+
+    def repair_announced_swap_targets(self) -> int:
+        """一次性修复历史公告事件：把只有哈希的目标冷钥改成明文掩码地址。
+
+        1.0.33 及以前的事件只写了 `new_coldkey_hash`；这里回读公告区块 extrinsic，
+        把明文目标冷钥补进详情并重新推送一条 enriched 消息，不改写事件历史。
+        """
+        repaired = 0
+        substrate = self._worker_substrate()
+        for event in self.store.announced_swap_events_without_target(self.network):
+            try:
+                details = dict(event.get("details") or {})
+                fields = dict(details.get("fields") or {})
+                actor = str(fields.get("who") or "")
+                raw_value = (event.get("raw_data") or {}).get("value") or {}
+                extrinsic_index = _number(raw_value.get("extrinsic_idx"))
+                block_number = _number(event.get("block_number"))
+                if details.get("backfilled") and block_number:
+                    block_number = max(0, block_number - COLDKEY_SWAP_ANNOUNCE_LEAD_BLOCKS)
+                new_coldkey = announced_coldkey_from_block(
+                    substrate, block_number, actor=actor, extrinsic_index=extrinsic_index,
+                )
+                if not new_coldkey:
+                    continue
+                patched = dict(event)
+                patched["details"] = {
+                    **details, "fields": {**fields, "new_coldkey": new_coldkey},
+                }
+                patched["block_number"] = block_number
+                enriched = self.enrich_coldkey_swap_announcement(
+                    patched, str(event.get("block_hash") or ""), substrate,
+                )
+                # 修复只针对目标地址，不能让原本已定位的子网退化成“待核实”。
+                repaired_details = dict(enriched.get("details") or {})
+                if (not repaired_details.get("affected_subnets")
+                        and details.get("affected_subnets")
+                        and event.get("netuid") is not None):
+                    repaired_details["affected_subnets"] = details["affected_subnets"]
+                    enriched["netuid"] = event["netuid"]
+                    enriched["summary"] = str(enriched["summary"]).replace(
+                        IDENTITY_NETUID_UNRESOLVED, f"SN{event['netuid']}", 1,
+                    )
+                    enriched["details"] = repaired_details
+                updated = self.store.update_event(event["event_id"], "enriched", {
+                    "summary": enriched["summary"],
+                    "details": enriched.get("details", {}),
+                    "netuid": enriched.get("netuid", event.get("netuid")),
+                    "enrichment_status": "complete",
+                    "last_enriched_at": now_iso(),
+                })
+                if updated:
+                    self.publish(updated, "enriched")
+                    repaired += 1
+            except Exception as exc:
+                LOG.warning("Announced swap target repair failed for %s: %s",
+                            event.get("event_id"), exc)
+        return repaired
 
     def poll_once(self) -> dict[str, Any]:
         best = self.rpc("chain_getHeader", [])
