@@ -55,6 +55,17 @@ LIFECYCLE_BACKFILL_VERSION = 1
 EMISSION_WEIGHT_ONE = (1 << 64) - 1
 EMISSION_WEIGHT_SLOTS = ("burn", "recycle", "owner", "validator", "miner")
 EMISSION_SPLIT_LABELS = ((2, "owner"), (3, "validators"), (4, "miners"))
+# 五槽权重任一变化小于 0.01 个百分点时视为链上舍入噪声，不推送（1.0.35）。
+EMISSION_NOISE_THRESHOLD_PERCENT = 0.01
+# 做空机制上线：全网治理开关，官方尚未定稿，多候选名兜底探测（1.0.35）。
+# 出处：PR #3268 / taostats protocol-changes（Shorts and longs）。
+SHORTS_ENABLED_STORAGE_CANDIDATES = (
+    "ShortsEnabled",
+    "ShortingEnabled",
+    "ShortEnabled",
+)
+SHORTS_ENABLED_CURSOR = "chain:shorts-enabled:v1"
+SHORTS_ENABLED_EVENT_NAME = "SubtensorModule.ShortsEnabled"
 
 
 def _decode_emission_weights(value: str | None) -> list[int] | None:
@@ -75,23 +86,59 @@ def _decode_emission_weights(value: str | None) -> list[int] | None:
 
 
 def _emission_weight_percent(weight: int) -> int:
+    """整数百分比，仅用于详情展示与兼容旧断言；摘要不得直接用它抹平小数变化。"""
     return round(int(weight) / EMISSION_WEIGHT_ONE * 100)
 
 
+def _emission_weight_percent_exact(weight: int) -> float:
+    """未取整的百分比，用于自适应摘要和噪声阈值判定。"""
+    return int(weight) / EMISSION_WEIGHT_ONE * 100
+
+
+def _emission_slot_changed(previous: int, current: int) -> bool:
+    """单槽变化是否达到噪声阈值（百分点），过滤 rao 级微抖动。"""
+    return abs(_emission_weight_percent_exact(current) - _emission_weight_percent_exact(previous)) >= EMISSION_NOISE_THRESHOLD_PERCENT
+
+
+def _emission_weights_changed(previous: list[int], current: list[int]) -> bool:
+    """五槽中任一槽变化达到阈值即视为真实变更。"""
+    return any(
+        _emission_slot_changed(old, new)
+        for old, new in zip(previous, current)
+    )
+
+
+def _format_emission_slot(previous: int, current: int) -> str | None:
+    """自适应精度格式化单个槽位：整数不同显示整数，整数相同但小数不同显示两位。"""
+    if not _emission_slot_changed(previous, current):
+        return None
+    old_int = _emission_weight_percent(previous)
+    new_int = _emission_weight_percent(current)
+    if old_int != new_int:
+        return f"{old_int}% → {new_int}%"
+    return (
+        f"{_emission_weight_percent_exact(previous):.2f}% → "
+        f"{_emission_weight_percent_exact(current):.2f}%"
+    )
+
+
 def _emission_split_summary(netuid: int, previous: list[int], current: list[int]) -> str:
-    """生成 Emission split changed 摘要，始终把 SN 编号放在最前面。"""
-    parts = [
-        f"{label} {_emission_weight_percent(previous[index])}% → "
-        f"{_emission_weight_percent(current[index])}%"
-        for index, label in EMISSION_SPLIT_LABELS
-    ]
+    """生成 Emission split changed 摘要：SN 编号最前，只列变化槽位，精度自适应。"""
+    parts: list[str] = []
+    for index, label in EMISSION_SPLIT_LABELS:
+        # 数组可能只有 3 槽或长度不一致，越界视为无变化。
+        if index >= len(previous) or index >= len(current):
+            continue
+        change = _format_emission_slot(previous[index], current[index])
+        if change:
+            parts.append(f"{label} {change}")
     for index, label in ((0, "burn"), (1, "recycle")):
-        if _emission_weight_percent(previous[index]) != _emission_weight_percent(current[index]):
-            parts.append(
-                f"{label} {_emission_weight_percent(previous[index])}% → "
-                f"{_emission_weight_percent(current[index])}%"
-            )
-    return f"SN{netuid} Emission split changed：" + " · ".join(parts)
+        if index >= len(previous) or index >= len(current):
+            continue
+        change = _format_emission_slot(previous[index], current[index])
+        if change:
+            parts.append(f"{label} {change}")
+    return f"SN{netuid} Emission split changed：" + (" · ".join(parts) if parts else "无实质变化")
 
 
 def _json_value(value: Any) -> Any:
@@ -662,7 +709,10 @@ class ChainCollector:
 
     def _sync_trading_background(self, block_hash: str | None) -> None:
         try:
-            records, height = _scan_trading_states_http(self.url, block_hash)
+            records, height, shorts_enabled, shorts_storage = _scan_trading_states_http(
+                self.url, block_hash
+            )
+            self._sync_shorts_state(shorts_enabled, shorts_storage, height, block_hash)
             current_netuids: set[int] = set()
             disabled_netuids = self.store.disabled_netuids(self.network)
             for record in records:
@@ -696,13 +746,14 @@ class ChainCollector:
                     ):
                         self._emit_emission_change(record, previous, height)
                     # 排放比例调整：新值来自链上 SubnetEmissionWeights，旧值来自本地快照。
-                    # 只有两侧都拿到五槽权重且确实变化时才推送，首次观察只建立基线。
+                    # 首次观察只建基线；只有变化达到 0.01 个百分点阈值才推送，过滤 rao 级噪声。
                     previous_weights = previous.get("emission_weights") if previous else None
                     current_weights = record.get("emission_weights")
                     if (
                         previous_weights
                         and current_weights
-                        and previous_weights != current_weights
+                        and len(previous_weights) == len(current_weights)
+                        and _emission_weights_changed(previous_weights, current_weights)
                     ):
                         self._emit_emission_weights_change(record, previous, height)
             self.store.reconcile_subnet_profiles(self.network, current_netuids)
@@ -809,6 +860,92 @@ class ChainCollector:
             "confidence": "high",
         }
         stored, created = self.store.create_event(event)
+        if created:
+            self.publish(stored, "discovered")
+
+    def _sync_shorts_state(self, enabled: bool | None, storage_name: str | None,
+                           height: int, block_hash: str | None) -> None:
+        """全网做空开关状态差分：未上线只建基线，false→true 才推送且幂等。"""
+        cursor = self.store.get_cursor(SHORTS_ENABLED_CURSOR) or {}
+        previous = cursor.get("enabled")
+        # 当前 runtime 还没有该存储：记录一次基线，避免上线瞬间误判成“由关到开”。
+        if enabled is None:
+            if not cursor:
+                self.store.set_collector_state(SHORTS_ENABLED_CURSOR, {
+                    "enabled": False,
+                    "status": "absent",
+                    "observed_at": now_iso(),
+                    "detected_at_block": height,
+                })
+            return
+        if previous is None:
+            # 首次观察到真实值，只建基线，不推送升级前的存量状态。
+            self.store.set_collector_state(SHORTS_ENABLED_CURSOR, {
+                "enabled": bool(enabled),
+                "status": "observed",
+                "storage": storage_name,
+                "observed_at": now_iso(),
+                "detected_at_block": height,
+            })
+            return
+        if bool(previous) or not enabled:
+            # 已开启过（含已推送）或本次仍关闭，均不重复推送。
+            if previous != bool(enabled) or cursor.get("storage") != storage_name:
+                self.store.set_collector_state(SHORTS_ENABLED_CURSOR, {
+                    **cursor,
+                    "enabled": bool(enabled),
+                    "storage": storage_name,
+                    "observed_at": now_iso(),
+                    "detected_at_block": height,
+                })
+            return
+        event_id = hashlib.sha256(
+            f"{self.network}:shorts-enabled:{block_hash or height}".encode()
+        ).hexdigest()
+        event = {
+            "event_id": event_id,
+            "network": self.network,
+            "netuid": 0,
+            "event_type": "做空机制",
+            "event_name": SHORTS_ENABLED_EVENT_NAME,
+            "source": "chain",
+            "source_url": (
+                "https://polkadot.js.org/apps/"
+                "?rpc=wss%3A%2F%2Fentrypoint-finney.opentensor.ai%3A443"
+                f"#/explorer/query/{block_hash}"
+            ),
+            "event_at": now_iso(),
+            "summary": "全网 做空机制已上线（协议级变更，无单一子网编号）",
+            "details": {
+                "field": storage_name or "ShortsEnabled",
+                "previous": False,
+                "current": True,
+                "detection_method": "state_diff",
+                "detected_at_block": height,
+                "network_wide": True,
+            },
+            "raw_data": {
+                "storage": storage_name,
+                "block_hash": block_hash,
+                "previous_state": cursor,
+            },
+            "block_number": height,
+            "block_hash": block_hash,
+            "event_index": None,
+            "chain_status": "observed",
+            "enrichment_status": "complete",
+            "confidence": "high",
+        }
+        stored, created = self.store.create_event(event)
+        self.store.set_collector_state(SHORTS_ENABLED_CURSOR, {
+            **cursor,
+            "enabled": True,
+            "status": "observed",
+            "storage": storage_name,
+            "observed_at": now_iso(),
+            "detected_at_block": height,
+            "event_id": event_id,
+        })
         if created:
             self.publish(stored, "discovered")
 
@@ -2128,7 +2265,29 @@ def _scan_subnet_identities_http(url: str, block_hash: str | None) -> list[tuple
     return records
 
 
-def _scan_trading_states_http(url: str, block_hash: str | None) -> tuple[list[dict[str, Any]], int]:
+def _scan_shorts_enabled_http(rpc: Any, block_hash: str) -> tuple[bool | None, str | None]:
+    """探测全网做空开关。返回 (是否开启, 命中的存储名)；全部不存在返回 (None, None)。
+
+    官方 PR #3268 尚未定稿，故依次尝试多个候选存储名；任一读到 SCALE bool 即返回。
+    None 表示当前 runtime 还没有该存储（未上线），调用方据此只建基线不推送。
+    """
+    for name in SHORTS_ENABLED_STORAGE_CANDIDATES:
+        key = "0x" + (_twox128(b"SubtensorModule") + _twox128(name.encode())).hex()
+        try:
+            value = rpc("state_getStorage", [key, block_hash])
+        except Exception:
+            continue
+        if value:
+            try:
+                raw = bytes.fromhex(str(value).removeprefix("0x"))
+                if raw and raw[0] in (0, 1):
+                    return bool(raw[0]), name
+            except (TypeError, ValueError):
+                continue
+    return None, None
+
+
+def _scan_trading_states_http(url: str, block_hash: str | None) -> tuple[list[dict[str, Any]], int, bool | None, str | None]:
     parsed = urlparse(url)
     scheme = {"ws": "http", "wss": "https"}.get(parsed.scheme, parsed.scheme)
     endpoint = urlunparse(parsed._replace(scheme=scheme))
@@ -2189,7 +2348,8 @@ def _scan_trading_states_http(url: str, block_hash: str | None) -> tuple[list[di
             "registration_block": registration_block,
             "block_hash": block_hash,
         })
-    return records, height
+    shorts_enabled, shorts_storage = _scan_shorts_enabled_http(rpc, block_hash)
+    return records, height, shorts_enabled, shorts_storage
 
 
 def _decode_identity_v3(value: str) -> dict[str, str] | None:

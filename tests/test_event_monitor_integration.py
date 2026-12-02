@@ -60,21 +60,21 @@ def test_event_monitor_page_assets_and_proxy_are_merged(merged_client):
 
     版本断言跟随 VERSION 走。1.0.26（出站代理增强）曾只改 CHANGELOG/
     README/HTML 的 ?v=，漏改本测试与 product_info.json；1.0.27 首次补齐，
-    1.0.31、1.0.32、1.0.33、1.0.34 继续同步，避免测试长期落后于实际版本。
+    1.0.31、1.0.32、1.0.33、1.0.34、1.0.35 继续同步，避免测试长期落后于实际版本。
     """
     client, _ = merged_client
 
     page = client.get("/event-monitor?embed=1")
     assert page.status_code == 200
     assert "监控地址" in page.text
-    assert "/static/event-monitor/styles.css?v=1.0.34" in page.text
-    assert "/static/event-monitor/app.js?v=1.0.34" in page.text
+    assert "/static/event-monitor/styles.css?v=1.0.35" in page.text
+    assert "/static/event-monitor/app.js?v=1.0.35" in page.text
     assert main_module.EVENT_MONITOR.settings.static_dir == main_module.EVENT_MONITOR_STATIC
 
     floating = client.get("/event-monitor/floating?mode=window")
     assert floating.status_code == 200
-    assert "/static/event-monitor/floating.css?v=1.0.34" in floating.text
-    assert "/static/event-monitor/floating.js?v=1.0.34" in floating.text
+    assert "/static/event-monitor/floating.css?v=1.0.35" in floating.text
+    assert "/static/event-monitor/floating.js?v=1.0.35" in floating.text
     assert client.get("/static/event-monitor/styles.css").status_code == 200
     assert client.get("/static/event-monitor/app.js").status_code == 200
     assert client.get("/event-monitor/floating?mode=window").status_code == 200
@@ -87,7 +87,7 @@ def test_event_monitor_page_assets_and_proxy_are_merged(merged_client):
     assert runtime["port"] > 0
     assert runtime["settings"]["database"].endswith("event_monitor.db")
     assert client.get("/api/health").json()["event_monitor"]["running"] is True
-    assert client.get("/event-api/product").json()["product"]["version"] == "1.0.34"
+    assert client.get("/event-api/product").json()["product"]["version"] == "1.0.35"
 
 
 def test_address_event_api_uses_current_manual_note_without_rewriting_summary(merged_client):
@@ -209,13 +209,13 @@ def test_address_transfer_simulation_uses_global_threshold(merged_client):
 
 
 def test_emission_simulation_signals(merged_client):
-    """1.0.33 扩展：排放开关之外新增“排放比例调整”模拟信号，断言随契约一起更新。"""
+    """1.0.35 扩展：新增全网“做空机制上线”模拟信号，断言随契约一起更新。"""
     client, _ = merged_client
     signals = client.get("/event-api/simulation/signals").json()["signals"]
     signal_ids = {signal["id"] for signal in signals}
     assert {
         "subnet_emission_enabled", "subnet_emission_disabled",
-        "subnet_emission_weights_changed",
+        "subnet_emission_weights_changed", "shorts_enabled",
     } <= signal_ids
 
     cases = [
@@ -238,6 +238,19 @@ def test_emission_simulation_signals(merged_client):
         assert event["event_type"] == expected_type
         assert event["event_name"] == expected_name
         assert event["summary"] == expected_summary
+
+    # 全网信号不需要 netuid：不传也能推送，摘要不带 SN 编号。
+    response = client.post(
+        "/event-api/simulation/events",
+        json={"signal_id": "shorts_enabled"},
+    )
+    assert response.status_code == 202, response.text
+    event = response.json()["event"]
+    assert event["source"] == "simulation"
+    assert event["event_type"] == "做空机制"
+    assert event["event_name"] == "SubtensorModule.ShortsEnabled"
+    assert event["summary"] == "全网 做空机制已上线（协议级变更，无单一子网编号；模拟）"
+    assert event["details"]["network_wide"] is True
 
     deleted = client.delete("/event-api/simulation/events")
     assert deleted.status_code == 200

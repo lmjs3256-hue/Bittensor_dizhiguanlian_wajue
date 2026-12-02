@@ -988,12 +988,18 @@ class MonitorHandler(SimpleHTTPRequestHandler):
         if signal.get("simulation_kind") == "address":
             self._simulate_address_event(body, signal)
             return
-        try:
-            netuid = int(body.get("netuid"))
-        except (TypeError, ValueError) as exc:
-            raise ValueError("simulation netuid 必须是整数") from exc
-        if not 0 <= netuid <= 65535:
-            raise ValueError("simulation netuid 超出 u16 范围")
+        # 全网级信号（如做空机制上线）没有单一子网编号，允许不传 netuid，
+        # 存库时用 0 兜底，但摘要模板本身不含 {netuid}，不会显示 SN0。
+        network_wide = signal.get("netuid_required") is False
+        if network_wide:
+            netuid = 0
+        else:
+            try:
+                netuid = int(body.get("netuid"))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("simulation netuid 必须是整数") from exc
+            if not 0 <= netuid <= 65535:
+                raise ValueError("simulation netuid 超出 u16 范围")
         summary = _signal_summary(signal["summary"], netuid)
         delayed_summary = (
             _signal_summary(signal.get("completed_summary", ""), netuid)
@@ -1022,6 +1028,7 @@ class MonitorHandler(SimpleHTTPRequestHandler):
                 "simulated": True,
                 "simulation_signal_id": signal_id,
                 "signal_meaning": signal["description"],
+                "network_wide": network_wide,
                 "payload": body.get("details") or {},
             },
             "raw_data": {"simulated": True, "input": body},

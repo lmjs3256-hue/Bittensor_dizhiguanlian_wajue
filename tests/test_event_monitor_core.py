@@ -892,7 +892,9 @@ class ChainShapeTests(unittest.TestCase):
             changed = ([{
                 "netuid": 99, "enabled": True, "registration_block": 9447220,
                 "block_hash": "0x" + "b" * 64,
-            }], 101)
+            }], 101, None, None)
+            # 1.0.35 契约扩展：巡检返回值新增 (shorts_enabled, storage_name)，
+            # 全网做空开关未上线时为 (None, None)，故旧断言同步升级而非放宽。
             with patch("app.event_monitor.chain._scan_trading_states_http", return_value=changed):
                 collector._sync_trading_background(None)
                 collector._sync_trading_background(None)
@@ -926,7 +928,9 @@ class ChainShapeTests(unittest.TestCase):
                 "emission_enabled": False,
                 "registration_block": 9447220,
                 "block_hash": "0x" + "b" * 64,
-            }], 101)
+            }], 101, None, None)
+            # 1.0.35 契约扩展：巡检返回值新增 (shorts_enabled, storage_name)，
+            # 全网做空开关未上线时为 (None, None)，故旧断言同步升级而非放宽。
             with patch("app.event_monitor.chain._scan_trading_states_http", return_value=changed):
                 collector._sync_trading_background(None)
                 collector._sync_trading_background(None)

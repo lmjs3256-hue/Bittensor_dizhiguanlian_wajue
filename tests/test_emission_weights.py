@@ -15,10 +15,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app.event_monitor.chain import (
+    EMISSION_NOISE_THRESHOLD_PERCENT,
     EMISSION_WEIGHT_ONE,
     ChainCollector,
     _decode_emission_weights,
     _emission_split_summary,
+    _emission_weights_changed,
     _emission_weight_percent,
 )
 from app.event_monitor.rules import load_rules, load_simulation_signals
@@ -73,6 +75,53 @@ class EmissionSplitDecodingTests(unittest.TestCase):
         self.assertEqual(signal["event_type"], "排放比例调整")
         self.assertEqual(signal["event_name"], "SubtensorModule.SubnetEmissionWeightsSet")
         self.assertIn("SN{netuid}", signal["summary"])
+
+
+class EmissionSplitPrecisionTests(unittest.TestCase):
+    """1.0.35：SN93 实测 40.65%→40.80% 被 round() 抹平成 41%→41% 的回归。"""
+
+    # 2026-12-02 SN93 事件块 9633105 的真实存储原值（链上一手核对）。
+    SN93_PREVIOUS = [0, 0, 3320329489486196244, 7563207292111677685, 7498643687853694257]
+    SN93_CURRENT = [0, 0, 3320329489486196244, 7563207292111677685, 7526313803964258584]
+
+    def test_sn93_small_change_shows_two_decimals(self) -> None:
+        summary = _emission_split_summary(93, self.SN93_PREVIOUS, self.SN93_CURRENT)
+        self.assertEqual(
+            summary,
+            "SN93 Emission split changed：miners 40.65% → 40.80%",
+        )
+
+    def test_unchanged_slots_are_omitted(self) -> None:
+        summary = _emission_split_summary(93, self.SN93_PREVIOUS, self.SN93_CURRENT)
+        self.assertNotIn("owner", summary)
+        self.assertNotIn("validators", summary)
+
+    def test_integer_change_keeps_original_format(self) -> None:
+        previous = [0, 0, _parts(33), _parts(15), _parts(52)]
+        current = [0, 0, _parts(20), _parts(47), _parts(33)]
+        self.assertEqual(
+            _emission_split_summary(72, previous, current),
+            "SN72 Emission split changed：owner 33% → 20% · validators 15% → 47% · miners 52% → 33%",
+        )
+
+    def test_noise_threshold_filters_rao_jitter(self) -> None:
+        self.assertEqual(EMISSION_NOISE_THRESHOLD_PERCENT, 0.01)
+        # 1 rao 级抖动远低于阈值，不得推送。
+        tiny = list(self.SN93_PREVIOUS)
+        tiny[4] += 1
+        self.assertFalse(_emission_weights_changed(self.SN93_PREVIOUS, tiny))
+        # 低于 0.01%，同样过滤（约 0.005%）。
+        small = list(self.SN93_PREVIOUS)
+        small[4] += int(EMISSION_WEIGHT_ONE * 0.00005)
+        self.assertFalse(_emission_weights_changed(self.SN93_PREVIOUS, small))
+        # SN93 真实变化 0.15%，必须推送。
+        self.assertTrue(_emission_weights_changed(self.SN93_PREVIOUS, self.SN93_CURRENT))
+
+    def test_summary_no_change_says_no_material_change(self) -> None:
+        self.assertEqual(
+            _emission_split_summary(93, self.SN93_PREVIOUS, list(self.SN93_PREVIOUS)),
+            "SN93 Emission split changed：无实质变化",
+        )
 
 
 class EmissionSplitPushTests(unittest.TestCase):
@@ -139,9 +188,11 @@ class EmissionSplitPushTests(unittest.TestCase):
                 "registration_block": 1,
                 "block_hash": "0x" + "a" * 64,
             }
+            # 1.0.35 契约扩展：巡检返回值新增 (shorts_enabled, storage_name)，
+            # 全网做空开关未上线时为 (None, None)，旧断言同步升级而非放宽。
             with patch(
                 "app.event_monitor.chain._scan_trading_states_http",
-                return_value=([base], 9630000),
+                return_value=([base], 9630000, None, None),
             ):
                 collector._sync_trading_background("unused")
             self.assertEqual(published, [])
@@ -151,12 +202,59 @@ class EmissionSplitPushTests(unittest.TestCase):
             changed = {**base, "emission_weights": current, "block_hash": "0x" + "b" * 64}
             with patch(
                 "app.event_monitor.chain._scan_trading_states_http",
-                return_value=([changed], 9635000),
+                return_value=([changed], 9635000, None, None),
             ):
                 collector._sync_trading_background("unused")
             self.assertEqual(len(published), 1)
             self.assertEqual(published[0][0]["event_type"], "排放比例调整")
             self.assertEqual(store.get_trading_state("finney", 72)["emission_weights"], current)
+
+    def test_sync_background_filters_noise_and_shows_sn93_precision(self) -> None:
+        """1.0.35 回归：rao 级抖动不推送；SN93 的 0.15% 变化显示两位小数。"""
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(Path(folder) / "events.db")
+            published: list = []
+            collector = self._collector(store, published)
+            sn93_old = [0, 0, 3320329489486196244, 7563207292111677685, 7498643687853694257]
+            base = {
+                "netuid": 93,
+                "enabled": True,
+                "emission_enabled": True,
+                "emission_weights": sn93_old,
+                "registration_block": 1,
+                "block_hash": "0x" + "a" * 64,
+            }
+            with patch(
+                "app.event_monitor.chain._scan_trading_states_http",
+                return_value=([base], 9633100, None, None),
+            ):
+                collector._sync_trading_background("unused")
+            self.assertEqual(published, [])
+
+            # rao 级抖动：不推送。
+            jitter = list(sn93_old)
+            jitter[4] += 1
+            noisy = {**base, "emission_weights": jitter, "block_hash": "0x" + "b" * 64}
+            with patch(
+                "app.event_monitor.chain._scan_trading_states_http",
+                return_value=([noisy], 9633102, None, None),
+            ):
+                collector._sync_trading_background("unused")
+            self.assertEqual(published, [])
+
+            # SN93 真实变化：推送且摘要显示两位小数。
+            sn93_new = [0, 0, 3320329489486196244, 7563207292111677685, 7526313803964258584]
+            real = {**base, "emission_weights": sn93_new, "block_hash": "0x" + "c" * 64}
+            with patch(
+                "app.event_monitor.chain._scan_trading_states_http",
+                return_value=([real], 9633105, None, None),
+            ):
+                collector._sync_trading_background("unused")
+            self.assertEqual(len(published), 1)
+            self.assertEqual(
+                published[0][0]["summary"],
+                "SN93 Emission split changed：miners 40.65% → 40.80%",
+            )
 
 
 if __name__ == "__main__":
