@@ -1,5 +1,24 @@
 # 变更记录
 
+## 1.0.37 · 修复 Funnel 未启用时启动脚本卡死 · 2026-12-04
+
+### 现象与根因
+
+用户双击 `启动-公网分享.cmd` 后窗口一直停在「正在启用 Funnel…」，Funnel 状态始终是 `{}`。实测单独运行 `tailscale funnel --bg 8766` 得到原文：
+
+```
+Funnel is not enabled on your tailnet.
+To enable, visit: https://login.tailscale.com/f/funnel?node=nnRmZaXHJR11CNTRL
+```
+
+根因有两层：① tailnet 管理端没有开启 Funnel 功能（需用户网页点一次启用）；② `tailscale.exe` 打印这句后**不退出**，旧脚本用 `& $Ts ... | Out-String` 同步等待，于是永远卡住，错误还被缓冲吞掉。
+
+### 改动
+
+- `funnel.ps1` 改用 `Start-Process` + `WaitForExit(25000)` 限时等待，超时强制结束子进程，不再卡死。
+- 错误输出重定向到 `logs/funnel-setup.*.log` 再读回；识别 `Funnel is not enabled`，用正则提取官方 `login.tailscale.com/f/funnel?node=...` 链接直接印给用户。
+- 回归测试 `tests/test_funnel_setup_guard.py`（3 条）：必须限时 / 必须识别未启用并给出链接 / 错误输出不能被缓冲吞掉。
+
 ## 1.0.36 · 新增 Tailscale Funnel 公网分享 · 2026-12-04
 
 ### 背景

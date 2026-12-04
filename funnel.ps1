@@ -89,10 +89,45 @@ if ($funnelJson.Trim() -notin @('', '{}') -and $funnelJson -notmatch [regex]::Es
     $null = & $Ts funnel reset 2>&1
 }
 Write-Host "正在启用 Funnel（公网 443 → 本机 $Port）…"
-$funnelOut = (& $Ts funnel --bg --https=443 "localhost:$Port" 2>&1 | Out-String)
-$enableCode = $LASTEXITCODE
+# tailscale.exe 在 tailnet 未启用 Funnel 时会打印提示但**不退出**（实测卡死），
+# 所以必须自己限时等待，并把输出重新导出来给用户看，不能让窗口永远停在
+# 「正在启用」。Start-Process 的重定向让错误不再被 Out-String 缓冲吞掉。
+$funnelOutLog = Join-Path $LogDir 'funnel-setup.out.log'
+$funnelErrLog = Join-Path $LogDir 'funnel-setup.err.log'
+Remove-Item -LiteralPath $funnelOutLog, $funnelErrLog -Force -ErrorAction SilentlyContinue
+$funnelProc = Start-Process -FilePath $Ts `
+    -ArgumentList @('funnel', '--bg', '--https=443', "localhost:$Port") `
+    -WindowStyle Hidden -PassThru `
+    -RedirectStandardOutput $funnelOutLog -RedirectStandardError $funnelErrLog
+$timedOut = -not $funnelProc.WaitForExit(25000)
+if ($timedOut) {
+    Stop-Process -Id $funnelProc.Id -Force -ErrorAction SilentlyContinue
+    $enableCode = -1
+} else {
+    $enableCode = $funnelProc.ExitCode
+}
+$funnelOut = ''
+foreach ($f in @($funnelOutLog, $funnelErrLog)) {
+    if (Test-Path -LiteralPath $f) {
+        $funnelOut += (Get-Content -LiteralPath $f -Raw -Encoding UTF8)
+    }
+}
 $check = (& $Ts funnel status --json 2>&1 | Out-String)
-if ($enableCode -ne 0 -or $check.Trim() -in @('', '{}')) {
+
+# 把官方给的启用链接直接印出来，用户不用自己翻网页找入口。
+if ($funnelOut -match 'Funnel is not enabled') {
+    $linkMatch = [regex]::Match($funnelOut, 'https://login\.tailscale\.com/f/funnel\S*')
+    $enableLink = if ($linkMatch.Success) { $linkMatch.Value } else { 'https://login.tailscale.com/admin/machines' }
+    Write-Host ""
+    Write-Host "[!] 你的 tailnet 还没启用 Funnel 功能（脚本已等 25 秒后退出）。" -ForegroundColor Red
+    Write-Host "    打开这个链接，登录后在页面上启用 Funnel：" -ForegroundColor Yellow
+    Write-Host "    $enableLink" -ForegroundColor Cyan
+    Write-Host "    启用后重新双击 启动-公网分享.cmd 即可。" -ForegroundColor Yellow
+    Write-Host ""
+    Read-Host "按回车键关闭"
+    exit 1
+}
+if ($timedOut -or $enableCode -ne 0 -or $check.Trim() -in @('', '{}')) {
     Write-Host ""
     Write-Host "[!] Funnel 启用失败。" -ForegroundColor Red
     if ($funnelOut.Trim()) { Write-Host $funnelOut -ForegroundColor Yellow }

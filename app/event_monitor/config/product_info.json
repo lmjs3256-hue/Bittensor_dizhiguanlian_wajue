@@ -1,11 +1,21 @@
 {
   "product": {
     "name": "Wallet Link · 事件监控",
-    "version": "1.0.36",
+    "version": "1.0.37",
     "released_at": "2026-12-04",
     "status": "合并稳定版"
   },
   "releases": [
+    {
+      "version": "1.0.37",
+      "date": "2026-12-04",
+      "title": "修复 Funnel 未启用时启动脚本卡死",
+      "changes": [
+        "tailscale.exe 在 tailnet 未启用 Funnel 时打印提示但不退出，脚本改为限时 25 秒等待并强制结束卡住的进程。",
+        "从官方报错中提取 login.tailscale.com 的 Funnel 启用链接并直接印在窗口里，用户不必自己找入口。",
+        "错误输出重定向到日志再读回，不再被 Out-String 缓冲吞掉。"
+      ]
+    },
     {
       "version": "1.0.36",
       "date": "2026-12-04",
