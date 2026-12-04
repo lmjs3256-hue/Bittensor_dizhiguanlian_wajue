@@ -1,5 +1,20 @@
 # 变更记录
 
+## 1.0.38 · 修复 Funnel 已启用却报启动失败 · 2026-12-04
+
+### 现象与根因
+
+用户在 tailnet 启用 Funnel 后「停止公网分享 → 再启用」仍提示启用失败。实测 `funnel status` 明明有正确的 Proxy 配置、`funnel-setup.out.log` 也打印 `Funnel started and running in the background`，但 `logs/funnel.url` 始终没生成。两个独立的 PowerShell 陷阱：
+
+1. **`Start-Process` 大小写代理冲突**：本机同时有 `HTTPS_PROXY` 和 `https_proxy`，`Start-Process` 抛「字典中已添加关键字 HTTPS_PROXY」直接失败。旧逻辑只在 `Get-ChildItem Env:` 也抛异常时才清小写副本，实测那次 `Get-ChildItem` 没抛、`Start-Process` 抛了，漏网。
+2. **`--bg` 模式没有退出码**：实测 `tailscale funnel --bg` 成功后 `$p.ExitCode` 是 `$null`，而 PowerShell 里 `$null -ne 0` 为 `True`，所以每次成功都被判成失败并 `exit 1`，网址文件写不进去。
+
+### 改动
+
+- `funnel.ps1` 开头**无条件**清掉小写代理副本（`http_proxy` / `https_proxy` / `all_proxy` / `no_proxy`），不再依赖 `Get-ChildItem` 是否抛异常。
+- 成功判据从 `$enableCode -ne 0` 改为 `$check -notmatch 'Proxy'`——直接看 `funnel status --json` 里有没有真实转发配置。
+- 回归测试 `tests/test_funnel_setup_guard.py` 从 3 条扩到 5 条：新增「代理大小写冲突必须无条件清理」「成功不得用 ExitCode 判断」。
+
 ## 1.0.37 · 修复 Funnel 未启用时启动脚本卡死 · 2026-12-04
 
 ### 现象与根因

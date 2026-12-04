@@ -1,9 +1,13 @@
-"""Funnel 启用失败时的卡死保护回归测试（1.0.37）。
+"""Funnel 启动脚本的四类实测故障回归（1.0.37 / 1.0.38）。
 
-实测：tailnet 未启用 Funnel 时，``tailscale.exe funnel --bg`` 打印
-``Funnel is not enabled on your tailnet`` 后**不退出**。旧脚本用
-``& $Ts ... 2>&1 | Out-String`` 同步等待，窗口永远停在「正在启用 Funnel…」，
-用户看不到任何错误。脚本必须自己限时等待，并把官方启用链接印出来。
+1. 1.0.37：tailnet 未启用 Funnel 时 ``tailscale.exe`` 打印提示后不退出，
+   旧脚本同步等待导致窗口永远卡在「正在启用」——必须限时并提取启用链接。
+2. 1.0.38：``Start-Process`` 在大小写双份代理变量下抛「字典中已添加关键字
+   HTTPS_PROXY」而根本没启动——必须无条件清掉小写副本。
+3. 1.0.38：``funnel --bg`` 成功时不设置退出码（``$p.ExitCode`` 为 ``$null``），
+   PowerShell 里 ``$null -ne 0`` 为 True，导致成功被误判成失败——成功判据
+   必须改为检查 ``funnel status`` 里的 Proxy 配置。
+4. 错误输出必须落盘再读回，不能被 Out-String 吞掉。
 """
 
 from __future__ import annotations
@@ -39,3 +43,22 @@ def test_funnel_output_is_not_buffered_away():
     script = _script()
     assert "RedirectStandardError $funnelErrLog" in script
     assert "Get-Content -LiteralPath $f -Raw" in script
+
+
+def test_proxy_case_collision_is_cleared_unconditionally():
+    """1.0.38：大小写双份代理变量会让 Start-Process 直接抛异常。"""
+
+    script = _script()
+    assert "[System.Environment]::SetEnvironmentVariable($name, $null, 'Process')" in script
+    # 必须是无条件 foreach，不能藏在 Get-ChildItem 的 catch 里。
+    assert "foreach ($name in @('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'))" in script
+    assert "Get-ChildItem Env: -ErrorAction Stop" not in script
+
+
+def test_success_is_not_judged_by_exit_code():
+    """1.0.38：funnel --bg 的 ExitCode 是 $null，$null -ne 0 为真会误判失败。"""
+
+    script = _script()
+    assert "$enableCode" not in script
+    assert "$check -notmatch 'Proxy'" in script
+    assert "不设置退出码" in script

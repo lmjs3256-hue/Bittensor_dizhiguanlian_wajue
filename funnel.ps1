@@ -10,14 +10,12 @@ $UrlFile = Join-Path $LogDir 'funnel.url'
 $CloudflaredUrl = Join-Path $LogDir 'cloudflared.url'
 $HealthUrl = "http://127.0.0.1:$Port/api/health"
 
-# PowerShell 5.1 在存在仅大小写不同的代理变量（HTTP_PROXY / http_proxy）时
-# 连 Get-ChildItem Env: 都会抛异常，Start-Process 也会失败。只在这种情况下去掉小写副本。
-try {
-    $null = Get-ChildItem Env: -ErrorAction Stop
-} catch {
-    foreach ($name in @('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy')) {
-        [System.Environment]::SetEnvironmentVariable($name, $null, 'Process')
-    }
+# PowerShell 5.1 在存在仅大小写不同的代理变量（HTTP_PROXY / http_proxy）时，
+# Start-Process 会抛「字典中已添加关键字 HTTPS_PROXY / https_proxy」而直接失败。
+# 实测：Get-ChildItem Env: 有时不抛、但 Start-Process 抛——所以必须无条件清掉
+# 小写副本，不能像以前那样等 Get-ChildItem 报错才清（1.0.38 修复）。
+foreach ($name in @('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy')) {
+    [System.Environment]::SetEnvironmentVariable($name, $null, 'Process')
 }
 
 New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
@@ -102,10 +100,11 @@ $funnelProc = Start-Process -FilePath $Ts `
 $timedOut = -not $funnelProc.WaitForExit(25000)
 if ($timedOut) {
     Stop-Process -Id $funnelProc.Id -Force -ErrorAction SilentlyContinue
-    $enableCode = -1
-} else {
-    $enableCode = $funnelProc.ExitCode
 }
+# 不要用 ExitCode 判断成功：tailscale funnel --bg 后台模式不设置退出码
+# （实测 $p.ExitCode 为 $null），而 PowerShell 里 $null -ne 0 为 True，
+# 会导致每次成功后都被误判成失败（1.0.38 修复）。真正的判据是下面的
+# funnel status 里有没有 Proxy 配置。
 $funnelOut = ''
 foreach ($f in @($funnelOutLog, $funnelErrLog)) {
     if (Test-Path -LiteralPath $f) {
@@ -127,7 +126,7 @@ if ($funnelOut -match 'Funnel is not enabled') {
     Read-Host "按回车键关闭"
     exit 1
 }
-if ($timedOut -or $enableCode -ne 0 -or $check.Trim() -in @('', '{}')) {
+if ($timedOut -or $check -notmatch 'Proxy' -or $check.Trim() -in @('', '{}')) {
     Write-Host ""
     Write-Host "[!] Funnel 启用失败。" -ForegroundColor Red
     if ($funnelOut.Trim()) { Write-Host $funnelOut -ForegroundColor Yellow }

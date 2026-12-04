@@ -1,11 +1,20 @@
 {
   "product": {
     "name": "Wallet Link · 事件监控",
-    "version": "1.0.37",
+    "version": "1.0.38",
     "released_at": "2026-12-04",
     "status": "合并稳定版"
   },
   "releases": [
+    {
+      "version": "1.0.38",
+      "date": "2026-12-04",
+      "title": "修复 Funnel 已启用却报失败的误判",
+      "changes": [
+        "无条件清掉小写代理变量，避免 Start-Process 因 HTTPS_PROXY/https_proxy 大小写冲突抛异常。",
+        "改用 funnel status 里的 Proxy 配置判断成功，不再依赖 --bg 模式下为空的 ExitCode。"
+      ]
+    },
     {
       "version": "1.0.37",
       "date": "2026-12-04",
