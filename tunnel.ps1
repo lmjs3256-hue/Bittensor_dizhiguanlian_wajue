@@ -67,6 +67,8 @@ Write-Host "隧道程序：$cfVersion"
 # 先启服务、后建隧道的话，服务只能看到上一次留下的旧网址（或压根没有）。
 # 所以这里先清掉旧网址和旧隧道进程，拿到新网址并落盘，最后才启动服务。
 Remove-Item -LiteralPath $UrlFile -Force -ErrorAction SilentlyContinue
+# 两种隧道互相清掉对方的旧网址文件，免得启动面板读到上一次的死地址。
+Remove-Item -LiteralPath (Join-Path $LogDir 'funnel.url') -Force -ErrorAction SilentlyContinue
 Get-Process cloudflared -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 function Start-Tunnel {
     param([string[]]$Extra)

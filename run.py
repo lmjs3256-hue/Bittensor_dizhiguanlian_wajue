@@ -20,9 +20,17 @@ def _default_route_address() -> str | None:
 
 
 def _tunnel_url_file() -> Path:
-    """tunnel.ps1 把 cloudflared 分配到的网址写在这个文件里。"""
+    """当前生效的公网网址文件：Funnel（固定）优先，其次 cloudflared（临时）。
 
-    return Path(__file__).resolve().parent / "logs" / netinfo.URL_FILE_NAME
+    两个脚本会互相清掉对方的旧文件；这里再按存在性优先一次，是为了防止
+    某次异常退出留下两个文件，让面板读到上一次的死地址。
+    """
+
+    logs = Path(__file__).resolve().parent / "logs"
+    funnel = logs / netinfo.FUNNEL_URL_FILE_NAME
+    if funnel.exists():
+        return funnel
+    return logs / netinfo.URL_FILE_NAME
 
 
 def _read_tunnel_url(wait_seconds: float = 6.0) -> str:
@@ -67,10 +75,10 @@ def _print_remote_banner(port: int, tunnel: bool = False) -> None:
         f" 本机       http://127.0.0.1:{port}",
     ]
     if tunnel:
-        # 隧道地址由 cloudflared 现分配，tunnel.ps1 会把最终网址写进
-        # logs/cloudflared.url。以前这里只印一句"见隧道程序打印的地址"，
-        # 但 cloudflared 是以隐藏窗口的后台进程跑的——用户根本看不到那个
-        # "打印"，于是点了启动远程也不知道该访问什么。能读到就直接印出来。
+        # 公网地址由启动脚本写进 logs/funnel.url（Tailscale Funnel，固定）
+        # 或 logs/cloudflared.url（临时隧道）。以前这里只印一句"见隧道程序
+        # 打印的地址"，但隧道程序是隐藏窗口的后台进程，用户根本看不到那个
+        # "打印"。能读到就直接印出来。
         url = _read_tunnel_url()
         if url:
             lines += [
@@ -81,7 +89,7 @@ def _print_remote_banner(port: int, tunnel: bool = False) -> None:
         else:
             lines += [
                 " 公网入口   尚未取得（隧道还在建立，或未以隧道模式启动）",
-                f"            稍后看 {_tunnel_url_file()} 文件里的 https://…trycloudflare.com",
+                f"            稍后看 {_tunnel_url_file()} 文件里的 https:// 网址",
             ]
     else:
         if tailscale:

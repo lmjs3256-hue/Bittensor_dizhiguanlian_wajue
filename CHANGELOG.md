@@ -1,5 +1,30 @@
 # 变更记录
 
+## 1.0.36 · 新增 Tailscale Funnel 公网分享 · 2026-12-04
+
+### 背景
+
+用户要把面板链接发给朋友用普通浏览器直接打开。Cloudflare TryCloudflare 匿名隧道申请连续多日返回 429（错误码 1015），换出口节点、关代理、按秒重试都无效，确认是 Cloudflare 服务端拒绝匿名申请，本地无解。Tailscale Funnel 官方文档明确支持「even if they don't use Tailscale」，且 `*.ts.net` 网址固定，比临时隧道更适合分享。
+
+### 新增
+
+- `启动-公网分享.cmd` + `funnel.ps1`：检测 Tailscale 登录 → `tailscale funnel --bg --https=443 localhost:8766` → 写 `logs/funnel.url` → 以 `--tunnel` 模式启动服务 → 打印固定网址和访问口令。朋友只需浏览器，不用装 App、不用登录同一账号。
+- `停止-公网分享.cmd`：`tailscale funnel reset` 关闭公网入口并清掉网址文件；本机服务继续运行，要停服务仍走 `停止.cmd`。
+- 401（Tailscale 被另一个 Windows 账户占用）单独识别并给出切换账户 / `tailscale set --operator=` 的具体指引，不再让人对着原始报错猜。
+
+### 改动
+
+- `app/netinfo.py` 新增 `FUNNEL_URL_FILE_NAME` 和 `funnel_running()`：Funnel 跑在 tailscaled 里，不是独立进程，改用 `funnel status --json` 判断入口是否还开着；关掉后不再显示死网址。
+- `read_tunnel_url()` 同时认 `*.ts.net` 和 `*.trycloudflare.com`，按入口类型选存活判断；Cloudflare 临时隧道逻辑一字未改。
+- `run.py` 面板优先读 `funnel.url`（固定），没有再读 `cloudflared.url`（临时）；两个脚本互相清掉对方的旧文件，避免异常退出后留下两个地址。
+- **不改** `app/access.py`：Funnel 转发带 `X-Forwarded-For`，现有「回环 + 转发头 ⇒ 远程」判据已经覆盖。
+
+### 验证
+
+- 新增 `tests/test_funnel_share.py`（8 条）：固定网址读取 / Funnel 关闭后不显示 / 垃圾内容 / 两文件并存时优先级 / 老临时链接不回退 / Funnel 来源必须输口令 / 带口令可进。
+- `tests/test_tunnel_access.py` 原有 13 条隧道鉴权测试继续通过。
+- 本地 Tailscale 实测：v1.106.3、`status` 返回 `100.95.206.119`、`Self.DNSName=pc-20260506jbna.tailea9077.ts.net`、Funnel 配置前 `funnel status --json` 为 `{}`。
+
 ## 1.0.35 · 做空机制上线监控与排放比例摘要精度修复 · 2026-12-02
 
 ### 新增：全网做空机制上线推送

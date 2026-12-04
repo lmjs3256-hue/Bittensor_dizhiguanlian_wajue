@@ -9,8 +9,12 @@ from __future__ import annotations
 import socket
 import time
 
-# 隧道网址文件（tunnel.ps1 写入）。放在这里是为了让「读网址」也只有一处。
+# 隧道网址文件。放在这里是为了让「读网址」也只有一处。
+#
+# 两条路各有自己的文件，启动器优先看 funnel.url（固定地址，用户主动切换过来），
+# 没有再看 cloudflared.url（临时地址）。两个脚本会互相清掉对方的旧文件。
 URL_FILE_NAME = "cloudflared.url"
+FUNNEL_URL_FILE_NAME = "funnel.url"
 
 
 def default_route_address() -> str | None:
@@ -108,14 +112,41 @@ def cloudflared_running() -> bool:
         return False
 
 
+def funnel_running() -> bool:
+    """Tailscale Funnel 是否仍处于开启状态。
+
+    Funnel 不是独立进程——它跑在 tailscaled 里，所以不能套用
+    ``cloudflared_running()`` 的进程判断。以 ``funnel status --json`` 是否有
+    配置为准：关掉 Funnel 后返回 ``{}``，这时文件里的旧网址就是死地址。
+    """
+
+    import os
+    import subprocess
+
+    exe = "tailscale.exe" if os.name == "nt" else "tailscale"
+    try:
+        out = subprocess.run(
+            [exe, "funnel", "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            errors="ignore",
+        )
+        if out.returncode != 0:
+            return False
+        return out.stdout.strip() not in ("", "{}")
+    except Exception:  # noqa: BLE001 - 探测失败就当没有，宁可少显示也不给错地址
+        return False
+
+
 def read_tunnel_url(url_file, wait_seconds: float = 6.0) -> str:
-    """读当前隧道网址；没有或不是合法地址时返回空串。
+    """读当前公网网址；没有、不是合法地址或入口已关闭时返回空串。
 
     ``wait_seconds``：文件还没写出来时最多等多久。服务刚起、隧道还在和
     Cloudflare 握手时值得等一会儿；只做"顺便看一眼"就传 0 立即返回。
 
-    只认文件内容不够：隧道进程退出后文件还留着，会让人对着一个死网址折腾。
-    所以先确认 cloudflared 进程还在，再返回网址。
+    只认文件内容不够：入口关掉后文件还留着，会让人对着一个死网址折腾。
+    所以先确认入口还活着——Cloudflare 看进程，Tailscale Funnel 看配置。
     """
 
     deadline = time.monotonic() + max(0.0, wait_seconds)
@@ -125,10 +156,14 @@ def read_tunnel_url(url_file, wait_seconds: float = 6.0) -> str:
             text = url_file.read_text(encoding="utf-8", errors="ignore").strip()
         except OSError:
             text = ""
-        if text.startswith("https://") and ".trycloudflare.com" in text:
+        if text.startswith("https://") and (
+            ".trycloudflare.com" in text or ".ts.net" in text
+        ):
             url = text.split()[0]
-        if url and cloudflared_running():
-            return url
+        if url:
+            alive = funnel_running() if ".ts.net" in url else cloudflared_running()
+            if alive:
+                return url
         if time.monotonic() >= deadline:
             return ""
         time.sleep(0.5)

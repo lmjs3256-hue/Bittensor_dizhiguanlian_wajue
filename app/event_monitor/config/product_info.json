@@ -1,11 +1,22 @@
 {
   "product": {
     "name": "Wallet Link · 事件监控",
-    "version": "1.0.35",
-    "released_at": "2026-12-02",
+    "version": "1.0.36",
+    "released_at": "2026-12-04",
     "status": "合并稳定版"
   },
   "releases": [
+    {
+      "version": "1.0.36",
+      "date": "2026-12-04",
+      "title": "新增 Tailscale Funnel 公网分享",
+      "changes": [
+        "新增 启动-公网分享.cmd + funnel.ps1：通过 Tailscale Funnel 把固定 https://xxx.ts.net 暴露到公网，朋友用普通浏览器直接打开，无需装 App 或登录同一账号。",
+        "配套 停止-公网分享.cmd 关闭 Funnel；不影响本机服务和 cloudflared 临时隧道。",
+        "启动面板同时识别 funnel.url（固定）与 cloudflared.url（临时），两者互相清理旧文件；Funnel 关闭后不再显示死网址。",
+        "Funnel 转发带 X-Forwarded-For，沿用现有口令校验，公网访客不会被当成主机本机。"
+      ]
+    },
     {
       "version": "1.0.35",
       "date": "2026-12-02",
