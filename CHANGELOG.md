@@ -1,5 +1,22 @@
 # 变更记录
 
+## 1.0.39 · 修复 Funnel 地址与口令没显示在网页面板 · 2026-12-04
+
+### 现象与根因
+
+`启动-公网分享.cmd` 已成功、Funnel 状态有正确转发、`funnel.url` 也已生成，但网页首屏「远程访问」面板里既没有公网地址，底部还挂着 11 月的 `*.trycloudflare.com` 死链接。两处漏改：
+
+1. **面板只读旧文件**：`_access_endpoints()` 写死 `cloudflared.url`；1.0.36 只在 `run.py` 的启动横幅里加了 Funnel 优先判定，页面接口没跟着改，于是 Funnel 地址一条都不显示。
+2. **启动状态没写回**：`funnel.ps1` 从不写 `logs/remote-launch.json`，面板底部 `上次启动：…` 一直显示 11 月那次 cloudflared 的旧网址和旧提示。
+
+### 改动
+
+- `netinfo.active_tunnel_url_file()`：把「Funnel 固定地址优先、cloudflared 临时地址兜底」收敛成唯一实现，`run.py` 横幅和 `main.py` 面板共用，禁止再各写一遍。
+- `netinfo.tunnel_url_hint()`：按网址类型给准确说明，不再把 Funnel 的固定地址说成「每次重启都换」。
+- `funnel.ps1` 启动成功写 `remote-launch.json` 的 `ready` 状态，Funnel 被外部关掉时写 `idle`；`停止-公网分享.cmd` 同步清状态。写文件用 .NET 无 BOM UTF-8（PS 5.1 的 `Set-Content -Encoding UTF8` 带 BOM，Python 读不了）。
+- 前端文案同步，并更正「切换模式必须重启服务」的过时注释（0.8.48 起就不重启了）。
+- 回归测试：`test_funnel_share.py` +6 条（面板能读到 Funnel 地址、Funnel 关掉后不显示死链、文案不再误导、共用网址判定），`test_funnel_setup_guard.py` +2 条（启动/停止脚本写回状态）。
+
 ## 1.0.38 · 修复 Funnel 已启用却报启动失败 · 2026-12-04
 
 ### 现象与根因

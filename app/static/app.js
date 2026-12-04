@@ -833,15 +833,16 @@ function renderAccessEndpoints(status) {
   list.innerHTML = rows.join("");
   if (note) {
     note.textContent = endpoints.remote
-      ? "上面任意一条都能打开。Tailscale 地址固定、只在自己的私有网络内可达，日常优先用它。"
+      ? "上面任意一条都能打开。Tailscale 与 Funnel 地址固定；带 .ts.net 的公网入口任何人拿到都能开，别把口令外传。"
       : "当前只监听本机，外部设备连不上。要开放远程，点下面的「启动远程访问」。";
   }
   renderLaunchStatus(status && status.launch, endpoints);
 }
 
-/* 远程访问组件上的两个启动按钮（0.8.45）。
-   切换模式必须重启服务，后端 spawn 独立启动器并把进度写进
-   logs/remote-launch.json；页面轮询 /api/access/status 直到不再是 launching。 */
+/* 远程访问组件上的两个启动按钮（0.8.48 起不重启服务）。
+   后端在运行时切换并把进度写进 logs/remote-launch.json；页面轮询
+   /api/access/status 直到不再是 launching。另有 启动-公网分享.cmd 走
+   Funnel，也会写同一个状态文件，面板底部据此显示「上次启动」。 */
 let launchPolling = null;
 
 function setLaunchButtonsDisabled(disabled) {
@@ -875,7 +876,7 @@ function renderLaunchStatus(launch, endpoints) {
     (item) => item.kind === "公网隧道"
   );
   label.textContent = hasTunnel
-    ? "公网隧道已就绪；网址每次重启都会换。"
+    ? "公网入口已就绪；Funnel 地址固定，Cloudflare 临时地址每次重启都会换。"
     : endpoints && endpoints.remote
       ? "当前已开放远程访问；要开公网入口点「启动公网隧道」。"
       : "当前仅本机可访问；点上面的按钮切换。";

@@ -1402,7 +1402,11 @@ def _access_endpoints(port: int) -> dict[str, Any]:
 
     tailscale = netinfo.tailscale_addresses()
     primary, others = netinfo.lan_addresses()
-    tunnel = netinfo.read_tunnel_url(ROOT_DIR / "logs" / netinfo.URL_FILE_NAME, 0)
+    # 必须和 run.py 的启动横幅共用同一个「当前网址文件」判定：Funnel 写的是
+    # funnel.url，1.0.36 曾让面板写死 cloudflared.url，导致公网地址整条消失。
+    tunnel = netinfo.read_tunnel_url(
+        netinfo.active_tunnel_url_file(ROOT_DIR / "logs"), 0
+    )
 
     items: list[dict[str, str]] = [
         {"kind": "本机", "value": f"http://127.0.0.1:{port}", "hint": "这台电脑自己打开"},
@@ -1428,7 +1432,7 @@ def _access_endpoints(port: int) -> dict[str, Any]:
             {
                 "kind": "公网隧道",
                 "value": tunnel,
-                "hint": "任意网络、无需装软件；网址每次重启都换",
+                "hint": netinfo.tunnel_url_hint(tunnel),
             }
         )
     token = settings_store.load_access_token() or ""

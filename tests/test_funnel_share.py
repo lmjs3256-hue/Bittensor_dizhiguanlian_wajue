@@ -10,11 +10,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 
 FUNNEL_URL = "https://pc-20260506jbna.tailea9077.ts.net"
 CLOUDFLARE_URL = "https://abc-def-ghi.trycloudflare.com"
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_funnel_url_is_read_from_file(tmp_path, monkeypatch):
@@ -81,6 +84,77 @@ def test_cloudflared_url_still_works(tmp_path, monkeypatch):
     monkeypatch.setattr(netinfo, "cloudflared_running", lambda: True)
 
     assert run._read_tunnel_url(0) == CLOUDFLARE_URL
+
+
+# -- 网页面板：1.0.39 修复 -------------------------------------------------
+
+def test_active_tunnel_url_file_is_shared_by_panel_and_banner(tmp_path):
+    """网址文件的选择只有一处实现，启动横幅和网页面板必须共用。"""
+
+    from app import netinfo
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "funnel.url").write_text(FUNNEL_URL, encoding="utf-8")
+    (logs / "cloudflared.url").write_text(CLOUDFLARE_URL, encoding="utf-8")
+
+    assert netinfo.active_tunnel_url_file(logs).name == "funnel.url"
+    (logs / "funnel.url").unlink()
+    assert netinfo.active_tunnel_url_file(logs).name == "cloudflared.url"
+
+
+def test_panel_shows_funnel_address_and_fixed_url_hint(funnel_settings, tmp_path, monkeypatch):
+    """Funnel 已启用时，网页「远程访问」面板必须出现公网地址和固定网址说明。
+
+    1.0.36 只改了 run.py，页面接口仍写死 cloudflared.url：脚本把地址写进
+    funnel.url 后页面一条公网入口都不显示，用户以为没启动成功。
+    """
+
+    import app.main as main_module
+    from app import access as access_mod
+    from app import netinfo
+
+    monkeypatch.setenv("WALLET_LINK_REMOTE", "1")
+    monkeypatch.setattr(access_mod, "remote_enabled", lambda: True)
+    monkeypatch.setattr(netinfo, "funnel_running", lambda: True)
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "funnel.url").write_text(FUNNEL_URL, encoding="utf-8")
+    (logs / "cloudflared.url").write_text(CLOUDFLARE_URL, encoding="utf-8")
+    monkeypatch.setattr(main_module, "ROOT_DIR", tmp_path)
+
+    payload = _client().get("/api/access/status").json()
+    tunnel_items = [i for i in payload["endpoints"]["items"] if i["kind"] == "公网隧道"]
+    assert len(tunnel_items) == 1
+    assert tunnel_items[0]["value"] == FUNNEL_URL
+    assert "固定不变" in tunnel_items[0]["hint"]
+
+
+def test_panel_drops_funnel_url_when_funnel_is_off(funnel_settings, tmp_path, monkeypatch):
+    """关掉 Funnel 后页面不能留着一条死链接。"""
+
+    import app.main as main_module
+    from app import access as access_mod
+    from app import netinfo
+
+    monkeypatch.setenv("WALLET_LINK_REMOTE", "1")
+    monkeypatch.setattr(access_mod, "remote_enabled", lambda: True)
+    monkeypatch.setattr(netinfo, "funnel_running", lambda: False)
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "funnel.url").write_text(FUNNEL_URL, encoding="utf-8")
+    monkeypatch.setattr(main_module, "ROOT_DIR", tmp_path)
+
+    payload = _client().get("/api/access/status").json()
+    assert not [i for i in payload["endpoints"]["items"] if i["kind"] == "公网隧道"]
+
+
+def test_panel_copy_does_not_claim_every_tunnel_url_changes():
+    """前端不能再把 Funnel 的固定地址说成「每次重启都会换」。"""
+
+    script = (ROOT / "app" / "static" / "app.js").read_text(encoding="utf-8")
+    assert "Funnel 地址固定" in script
+    assert '"公网隧道已就绪；网址每次重启都会换。"' not in script
 
 
 # -- 鉴权：Funnel 转发必须当成远程 -----------------------------------------

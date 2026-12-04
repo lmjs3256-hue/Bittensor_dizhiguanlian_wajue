@@ -1,11 +1,21 @@
 {
   "product": {
     "name": "Wallet Link · 事件监控",
-    "version": "1.0.38",
+    "version": "1.0.39",
     "released_at": "2026-12-04",
     "status": "合并稳定版"
   },
   "releases": [
+    {
+      "version": "1.0.39",
+      "date": "2026-12-04",
+      "title": "修复 Funnel 地址与口令没显示在网页面板",
+      "changes": [
+        "网页面板与启动横幅共用同一个当前网址文件判定，Funnel 的 *.ts.net 固定地址能正确显示。",
+        "Funnel 启动/停止时写回 remote-launch.json，面板底部不再挂着上一次的 cloudflared 死链接。",
+        "按隧道类型给出准确说明：Funnel 地址固定，Cloudflare 临时地址每次重启才换。"
+      ]
+    },
     {
       "version": "1.0.38",
       "date": "2026-12-04",

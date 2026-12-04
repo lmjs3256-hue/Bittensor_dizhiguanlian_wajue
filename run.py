@@ -20,17 +20,13 @@ def _default_route_address() -> str | None:
 
 
 def _tunnel_url_file() -> Path:
-    """当前生效的公网网址文件：Funnel（固定）优先，其次 cloudflared（临时）。
+    """当前生效的公网网址文件。
 
-    两个脚本会互相清掉对方的旧文件；这里再按存在性优先一次，是为了防止
-    某次异常退出留下两个文件，让面板读到上一次的死地址。
+    判定统一放在 :func:`netinfo.active_tunnel_url_file`，网页面板也调它——
+    1.0.36 的两处实现不一致曾导致面板读不到 Funnel 地址（1.0.39 修复）。
     """
 
-    logs = Path(__file__).resolve().parent / "logs"
-    funnel = logs / netinfo.FUNNEL_URL_FILE_NAME
-    if funnel.exists():
-        return funnel
-    return logs / netinfo.URL_FILE_NAME
+    return netinfo.active_tunnel_url_file(Path(__file__).resolve().parent / "logs")
 
 
 def _read_tunnel_url(wait_seconds: float = 6.0) -> str:

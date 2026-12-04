@@ -62,3 +62,27 @@ def test_success_is_not_judged_by_exit_code():
     assert "$enableCode" not in script
     assert "$check -notmatch 'Proxy'" in script
     assert "不设置退出码" in script
+
+
+def test_funnel_writes_launch_state_for_web_panel():
+    """1.0.39：面板底部「上次启动」读 remote-launch.json，Funnel 必须写回。
+
+    旧文件里停着 11 月的 cloudflared 死链接，Funnel 脚本从不更新，
+    于是地址栏有公网地址、下面还挂着上一次的临时隧道提示。
+    """
+
+    script = _script()
+    assert "remote-launch.json" in script
+    assert "Write-FunnelLaunchState" in script
+    assert "-State 'ready'" in script
+    assert "-State 'idle'" in script  # Funnel 被外部关掉时清掉
+    # PS 5.1 的 Set-Content -Encoding UTF8 带 BOM，Python json.loads 读不了。
+    assert "[System.Text.UTF8Encoding]::new($false)" in script
+
+
+def test_stop_share_clears_launch_state():
+    """停止分享后同样要清状态，不能留下一条永远「已就绪」的旧提示。"""
+
+    text = (ROOT / "停止-公网分享.cmd").read_text(encoding="utf-8")
+    assert "remote-launch.json" in text
+    assert "state='idle'" in text

@@ -8,7 +8,30 @@ $LogDir = Join-Path $Root 'logs'
 $ErrLog = Join-Path $LogDir 'wallet-link.stderr.log'
 $UrlFile = Join-Path $LogDir 'funnel.url'
 $CloudflaredUrl = Join-Path $LogDir 'cloudflared.url'
+$LaunchStateFile = Join-Path $LogDir 'remote-launch.json'
 $HealthUrl = "http://127.0.0.1:$Port/api/health"
+
+# 网页面板底部的「上次启动」读 logs/remote-launch.json。旧文件里停着 11 月的
+# cloudflared 死链接，Funnel 又不写它，于是地址栏有了、下面还是旧提示（1.0.39）。
+# 用 .NET 写无 BOM UTF-8：PowerShell 5.1 的 Set-Content -Encoding UTF8 带 BOM，
+# Python 的 json.loads 读不了。
+function Write-FunnelLaunchState {
+    param([string]$State, [string]$Message, [string]$Url)
+    $utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $data = [ordered]@{
+        state = $State
+        mode = 'funnel'
+        message = $Message
+        url = $Url
+        updated_at = $utc
+    }
+    if ($State -eq 'ready') {
+        $data['started_at'] = $utc
+        $data['finished_at'] = $utc
+    }
+    $json = $data | ConvertTo-Json -Compress
+    [System.IO.File]::WriteAllText($LaunchStateFile, $json, [System.Text.UTF8Encoding]::new($false))
+}
 
 # PowerShell 5.1 在存在仅大小写不同的代理变量（HTTP_PROXY / http_proxy）时，
 # Start-Process 会抛「字典中已添加关键字 HTTPS_PROXY / https_proxy」而直接失败。
@@ -141,6 +164,7 @@ if ($timedOut -or $check -notmatch 'Proxy' -or $check.Trim() -in @('', '{}')) {
 # 免得启动面板读到上一次的死地址。
 Set-Content -LiteralPath $UrlFile -Value $publicUrl -Encoding ascii
 Remove-Item -LiteralPath $CloudflaredUrl -Force -ErrorAction SilentlyContinue
+Write-FunnelLaunchState -State 'ready' -Message "公网分享已就绪：$publicUrl" -Url $publicUrl
 
 # -- 4. 启动服务（隧道模式） -----------------------------------------------
 # 网址已落盘，run.py 启动时就能把公网入口写进控制台和启动日志。
@@ -206,4 +230,5 @@ try {
     }
 } finally {
     Remove-Item -LiteralPath $UrlFile -Force -ErrorAction SilentlyContinue
+    Write-FunnelLaunchState -State 'idle' -Message '' -Url ''
 }

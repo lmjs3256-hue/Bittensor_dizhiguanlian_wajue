@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import socket
 import time
+from pathlib import Path
 
 # 隧道网址文件。放在这里是为了让「读网址」也只有一处。
 #
@@ -15,6 +16,31 @@ import time
 # 没有再看 cloudflared.url（临时地址）。两个脚本会互相清掉对方的旧文件。
 URL_FILE_NAME = "cloudflared.url"
 FUNNEL_URL_FILE_NAME = "funnel.url"
+
+
+def active_tunnel_url_file(logs_dir: Path | str | None = None) -> Path:
+    """当前生效的公网网址文件：Funnel（固定）优先，其次 cloudflared（临时）。
+
+    ``run.py`` 的启动横幅和 ``main.py`` 的网页面板必须调**同一个**函数。
+    1.0.36 只在 run.py 里做了优先判断、面板仍写死 ``cloudflared.url``，
+    结果 Funnel 明明起来了网页上却一条公网地址都不显示（1.0.39 修复）。
+    两个脚本异常退出时可能留下两个文件，这里按存在性再兜一层，
+    绝不读回上一次的死地址。
+    """
+
+    logs = Path(logs_dir) if logs_dir is not None else Path(__file__).resolve().parent.parent / "logs"
+    funnel = logs / FUNNEL_URL_FILE_NAME
+    if funnel.exists():
+        return funnel
+    return logs / URL_FILE_NAME
+
+
+def tunnel_url_hint(url: str) -> str:
+    """按隧道类型给一句准确说明——Funnel 地址固定，临时隧道才每次都换。"""
+
+    if ".ts.net" in url:
+        return "任意网络、朋友浏览器直接打开；网址固定不变"
+    return "任意网络、无需装软件；网址每次重启都换"
 
 
 def default_route_address() -> str | None:
