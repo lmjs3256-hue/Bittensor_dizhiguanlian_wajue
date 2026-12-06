@@ -19,6 +19,41 @@ from .storage import Store, now_iso
 LOG = logging.getLogger(__name__)
 REPO_PART = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 
+# Bittensor 主网 GitHub 动态监控（1.0.45）：全网级事件，无单一 netuid。
+# 一手核实（2026-12-06，GitHub API）：主链 RaoFoundation/subtensor（description
+# "Bittensor"，活跃，按 runtime 发 Release）；btcli / bittensor 已随组织迁移到
+# RaoFoundation 且归档（2026-07 后无更新），仍保留监控以便历史版本对齐。
+# 这些仓库不属于任何子网项目方台账，绝不写入带 netuid 的 repositories 表。
+PROTOCOL_REPOSITORIES: tuple[tuple[str, str], ...] = (
+    ("RaoFoundation", "subtensor"),
+    ("RaoFoundation", "btcli"),
+    ("RaoFoundation", "bittensor"),
+)
+PROTOCOL_STATE_COLLECTOR = "github:protocol-releases"
+PROTOCOL_EVENTS = {
+    "release": ("Bittensor 主网上线新版本", "GitHub.ProtocolRelease"),
+    "candidate": ("Bittensor 主网候选版本", "GitHub.ProtocolReleaseCandidate"),
+    "commit": ("Bittensor 主网代码更新", "GitHub.ProtocolCommit"),
+}
+
+# 重要 commit 判定：主链提交频繁，只推版本/spec、安全、关键修复、breaking、
+# 发布相关，避免刷屏。评级达到「重大/大」的也纳入。
+IMPORTANT_COMMIT_RE = re.compile(
+    r"(spec[ _-]?version|runtime[ _-]?version|release|security|critical|hotfix|"
+    r"breaking|upgrade|emergency|revert|CVE|spec_version)",
+    re.IGNORECASE,
+)
+
+
+def is_important_protocol_commit(message: str, files_changed: int = 0,
+                                 changes: int = 0, rating: str = "") -> bool:
+    """主链 commit 是否值得推送：关键词命中，或评级达到「重大」。"""
+    if IMPORTANT_COMMIT_RE.search(str(message or "")):
+        return True
+    if rating in {"重大", "大"}:
+        return True
+    return files_changed >= 30 or changes >= 800
+
 
 class GitHubError(RuntimeError):
     pass
@@ -343,6 +378,215 @@ class GitHubCollector:
         )
         return created
 
+    def _protocol_repo(self, owner: str, name: str,
+                       baseline: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        """构造主网固定仓库的伪 repo 行（不落 repositories 表）。"""
+        key = f"{owner}/{name}"
+        state = baseline.setdefault(key, {})
+        return {
+            "repository_id": key,
+            "network": self.network,
+            "netuid": 0,
+            "owner": owner,
+            "name": name,
+            "default_branch": state.get("branch") or "main",
+            "commit_cursor": state.get("commit_cursor"),
+            "release_cursor": state.get("release_cursor"),
+            "html_url": f"https://github.com/{owner}/{name}",
+        }
+
+    def _protocol_release_event(self, repo: dict[str, Any], item: dict[str, Any],
+                                *, candidate: bool) -> dict[str, Any]:
+        """生成全网级 Release 事件。prerelease 标候选，不冒充正式上线。"""
+        tag = str(item.get("tag_name") or "")
+        name = str(item.get("name") or tag or "未命名版本")
+        release_id = str(item.get("id") or tag)
+        kind = "candidate" if candidate else "release"
+        event_type, event_name = PROTOCOL_EVENTS[kind]
+        event_id = hashlib.sha256(
+            f"github:protocol:{repo['owner']}/{repo['name']}:release:{release_id}:{kind}".encode()
+        ).hexdigest()
+        prefix = "候选版本（尚未正式上线）" if candidate else "正式上线新版本"
+        return {
+            "event_id": event_id,
+            "network": self.network,
+            "netuid": 0,
+            "event_type": event_type,
+            "event_name": event_name,
+            "source": "github",
+            "source_url": item.get("html_url"),
+            "event_at": item.get("published_at") or item.get("created_at") or now_iso(),
+            "summary": f"全网 {event_type}：{name}（{tag}）{prefix}",
+            "details": {
+                "kind": "protocol_release",
+                "candidate": candidate,
+                "tag": tag,
+                "name": name,
+                "repository": f"{repo['owner']}/{repo['name']}",
+                "network_wide": True,
+            },
+            "raw_data": item,
+            "chain_status": None,
+            "enrichment_status": "complete",
+            "confidence": "high",
+        }
+
+    def _protocol_commit_event(self, repo: dict[str, Any],
+                               item: dict[str, Any]) -> dict[str, Any]:
+        """生成全网级重要 commit 事件。"""
+        sha = str(item.get("sha", ""))
+        commit = item.get("commit") or {}
+        author = commit.get("author") or {}
+        message = str(commit.get("message", ""))
+        brief = _commit_message_text(message)
+        event_type, event_name = PROTOCOL_EVENTS["commit"]
+        event_id = hashlib.sha256(
+            f"github:protocol:{repo['owner']}/{repo['name']}:commit:{sha}".encode()
+        ).hexdigest()
+        return {
+            "event_id": event_id,
+            "network": self.network,
+            "netuid": 0,
+            "event_type": event_type,
+            "event_name": event_name,
+            "source": "github",
+            "source_url": item.get("html_url"),
+            "event_at": author.get("date") or now_iso(),
+            "summary": f"全网 {event_type}：{repo['owner']}/{repo['name']} {brief}",
+            "details": {
+                "kind": "protocol_commit",
+                "sha": sha,
+                "message": message,
+                "repository": f"{repo['owner']}/{repo['name']}",
+                "change_brief": brief,
+                "network_wide": True,
+            },
+            "raw_data": {"list_item": item},
+            "chain_status": None,
+            "enrichment_status": "complete",
+            "confidence": "high",
+        }
+
+    def poll_protocol_github(self) -> dict[str, Any]:
+        """轮询固定主网仓库：正式/候选 Release 与重要 commit，全网级推送。
+
+        基线存 collector_state（不是 repositories 表，避免污染子网台账）：
+        首次观察只记游标不推送；候选 release 转正时以新 event_id 再推一条
+        「正式上线」，两条共存、互不覆盖。
+        """
+        baseline = self.store.get_cursor(PROTOCOL_STATE_COLLECTOR) or {}
+        # GitHub 匿名 API 每小时仅 60 次；3 个主网仓库每轮需 6 次请求，
+        # 不能跟子网轮询一样每 5 分钟跑。按 token 有无设置独立间隔。
+        poll_interval = 300 if getattr(self.client, "token", None) else 1800
+        try:
+            last_poll = float(baseline.get("last_poll_at") or 0)
+        except (TypeError, ValueError):
+            last_poll = 0.0
+        if last_poll and time.time() - last_poll < poll_interval:
+            return {"skipped": True, "poll_interval_seconds": poll_interval}
+        baseline["last_poll_at"] = time.time()
+        created: list[dict[str, Any]] = []
+        releases_seen = 0
+        candidates_seen = 0
+        commits_seen = 0
+        failures = 0
+        for owner, name in PROTOCOL_REPOSITORIES:
+            repo = self._protocol_repo(owner, name, baseline)
+            state = baseline.setdefault(f"{owner}/{name}", {})
+            try:
+                releases = self._releases(repo, repo.get("release_cursor"))
+                commits = self._commits(repo, repo["default_branch"], repo.get("commit_cursor"))
+            except GitHubRateLimitError:
+                raise
+            except (GitHubError, GitHubBacklogError) as exc:
+                failures += 1
+                LOG.warning("Protocol GitHub poll failed for %s/%s: %s", owner, name, exc)
+                continue
+            if not state.get("bootstrap_at"):
+                state["bootstrap_at"] = now_iso()
+                state["release_cursor"] = str(releases[0].get("id") or "") if releases else ""
+                state["commit_cursor"] = str(commits[0].get("sha") or "") if commits else ""
+                state["branch"] = repo["default_branch"]
+                # 基线时已有的候选也要记下来，之后转正才能识别。
+                state["candidate_ids"] = sorted(
+                    str(item.get("id") or item.get("tag_name") or "")
+                    for item in releases
+                    if item.get("prerelease") and not item.get("draft")
+                )
+                continue
+
+            prior_candidates = set(state.get("candidate_ids") or [])
+            # 当前候选集合要从全部 release 计算：若候选未转正，它仍在列表顶部、
+            # 游标不变，不能因为不在「新 release」里就把候选状态丢掉。
+            candidate_ids_now = {
+                str(item.get("id") or item.get("tag_name") or "")
+                for item in releases
+                if item.get("prerelease") and not item.get("draft")
+                and (item.get("id") or item.get("tag_name"))
+            }
+            # 候选转正式：release id 不变、游标相同，必须在全部 release 里
+            # 按「上轮候选 id + 本轮非 prerelease」识别，不能只用游标截断的列表。
+            for item in releases:
+                release_id = str(item.get("id") or item.get("tag_name") or "")
+                if item.get("draft") or not release_id:
+                    continue
+                if release_id in prior_candidates and not item.get("prerelease"):
+                    created.append(self._protocol_release_event(
+                        repo, item, candidate=False
+                    ))
+                    releases_seen += 1
+
+            # 新 release（游标之后）：正式版与新候选都推；已按转正处理的跳过。
+            old_release_cursor = str(repo.get("release_cursor") or "")
+            for item in releases:
+                release_id = str(item.get("id") or item.get("tag_name") or "")
+                if release_id and old_release_cursor and release_id == old_release_cursor:
+                    break
+                if item.get("draft") or not release_id:
+                    continue
+                candidate = bool(item.get("prerelease"))
+                if not candidate and release_id in prior_candidates:
+                    continue  # 上面已按候选转正推送，避免重复
+                created.append(self._protocol_release_event(
+                    repo, item, candidate=candidate
+                ))
+                if candidate:
+                    candidates_seen += 1
+                else:
+                    releases_seen += 1
+            state["candidate_ids"] = sorted(candidate_ids_now)
+            if releases:
+                state["release_cursor"] = str(releases[0].get("id") or "")
+
+            old_commit_cursor = str(repo.get("commit_cursor") or "")
+            for item in commits:
+                sha = str(item.get("sha", ""))
+                if sha and old_commit_cursor and sha == old_commit_cursor:
+                    break
+                if not sha:
+                    continue
+                commit = item.get("commit") or {}
+                if is_important_protocol_commit(str(commit.get("message", ""))):
+                    created.append(self._protocol_commit_event(repo, item))
+                    commits_seen += 1
+            if commits:
+                state["commit_cursor"] = str(commits[0].get("sha") or "")
+
+        self.store.set_collector_state(PROTOCOL_STATE_COLLECTOR, baseline)
+        saved: list[dict[str, Any]] = []
+        for event in created:
+            stored, was_created = self.store.create_event(event)
+            if was_created:
+                saved.append(stored)
+                self.publish(stored, "discovered")
+        return {
+            "releases": releases_seen,
+            "candidates": candidates_seen,
+            "commits": commits_seen,
+            "events_created": len(saved),
+            "failures": failures,
+        }
+
     def poll_once(self) -> dict[str, Any]:
         repos = self.store.list_polling_repositories(self.network)
         queued_total = len(repos)
@@ -409,6 +653,24 @@ class GitHubCollector:
                     if len(in_flight) == before:
                         break
 
+        # 主网固定仓库（主链+官方核心库）全网级监控：独立于子网轮询，
+        # 有自己的节流与游标；失败或限流都隔离，不影响子网采集状态。
+        protocol_summary: dict[str, Any] = {}
+        try:
+            protocol_summary = self.poll_protocol_github()
+        except GitHubRateLimitError as exc:
+            # 主网轮询撞限流：把 reset 信息并进子网状态，让面板能提示，
+            # 但不改变上面按子网轮询算出的 state（避免一次限流把两路都标黄）。
+            protocol_summary = {
+                "rate_limited": True,
+                "rate_limit_reset_at": getattr(exc, "reset_at", None),
+            }
+            LOG.warning("Protocol GitHub poll rate limited: %s", exc)
+        except Exception as exc:
+            LOG.exception("Protocol GitHub poll failed")
+            protocol_summary = {"error": str(exc)[:300]}
+        created += int(protocol_summary.get("events_created") or 0)
+
         if successes == attempted:
             self.store.resolve_alerts("github")
         if rate_limited:
@@ -435,6 +697,7 @@ class GitHubCollector:
             "duration_ms": round((time.monotonic() - started) * 1000),
             "updated_at": now_iso(),
             "api_rate_limit": getattr(self.client, "rate_limit", None),
+            "protocol_github": protocol_summary,
         }
         self.status("github", state, summary)
         return summary

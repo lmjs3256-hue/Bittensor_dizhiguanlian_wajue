@@ -1,5 +1,15 @@
 # 变更记录
 
+## 1.0.45 · 主网 GitHub 版本监控与参数折叠 · 2026-12-06
+
+- 事件监控新增 **Bittensor 主网 GitHub 动态监控**：固定监控主链 `RaoFoundation/subtensor` 与官方核心库 `btcli` / `bittensor`，全部为**全网级事件**（无单一子网编号，摘要以「全网」开头）。经用户确认采用「GitHub 正式 Release 即推送」口径：非 prerelease 的 Release 推「主网上线新版本」，prerelease/proposed 推「候选版本（尚未正式上线）」，候选转正式时以新 event_id 再推一条正式上线、两条共存。
+- 同时监控默认分支**重要提交**（版本/spec、安全、关键修复、breaking、发布相关或评级「重大」），过滤 Cargo.lock、文档笔误、Merge PR 等噪声，避免刷屏。首轮只建基线不推送；游标存 `collector_state`，不污染带 netuid 的 `repositories` 表。
+- GitHub 匿名 API 每小时仅 60 次，主网轮询设独立节流（匿名 30 分钟 / 有 Token 5 分钟），限流异常隔离，不影响子网仓库采集状态。
+- 一手核实：主链仓库 description 为 "Bittensor"、活跃，v498 正式 / v499 标 proposed；`bittensor-sdk` 不存在，未编造。事件详情适配新事件名（Release 显示版本标签/候选状态，主网事件标注全网级）。
+- 模拟信号新增「主网上线新版本 / 候选版本 / 主网代码更新」三项（`netuid_required:false`），`_signal_summary` 支持 `{tag}` / `{repo}` 占位符、缺省写「待核实」。
+- 应用户要求：做空「Root 可调参数」表改为**可折叠**（`<details>`，默认展开），并用 localStorage 记住展开/收起状态，重新查询后不被重置。
+- 回归测试 `tests/test_protocol_github.py` +10 条（正式/候选分类、候选转正式、候选状态跨轮保持、重要提交过滤、基线不推送、限流隔离、占位符）+ 折叠断言；全量 `pytest` **958 passed**。
+
 ## 1.0.44 · 做空 Root 参数读取与展示 · 2026-12-06
 
 - 「做空额度计算」新增 **Root 可调参数表**：按 `params.rs` 源码字段顺序解码并显示全部 16 个 root/sudo 可设参数——3 个开关（做空/做多/买入做多）、`ShortParams` 3 项、`LongParams` 3 项、`LendingParams` 5 项、`WorkBudgets` 2 项，每项带中文名、当前值、单位、来源标记和对应 setter。

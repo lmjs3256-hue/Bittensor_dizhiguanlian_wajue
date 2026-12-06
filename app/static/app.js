@@ -351,10 +351,12 @@ function renderShortsRootParams(payload) {
   const limitHint = limits.max_charges_per_block
     ? `每块计息/到期硬上限 ${shortsNumber(limits.max_charges_per_block, 0)} / ${shortsNumber(limits.max_expiries_per_block, 0)} 笔（runtime 常量，非 root 参数）`
     : "";
-  return `<div class="shorts-params">
-    <div class="shorts-params-head"><h3>Root 可调参数（只读）</h3><span>${esc(limitHint)}</span></div>
-    ${rows}
-  </div>`;
+  let opened = true;
+  try { opened = localStorage.getItem("shorts-root-params-open") !== "0"; } catch (_) { /* 隐私模式下忽略 */ }
+  return `<details class="shorts-params"${opened ? " open" : ""}>
+    <summary class="shorts-params-head"><h3>Root 可调参数（只读）· 点击折叠/展开</h3><span>${esc(limitHint)}</span></summary>
+    <div class="shorts-params-body">${rows}</div>
+  </details>`;
 }
 
 function renderShortsQuote(payload) {
@@ -398,6 +400,15 @@ function renderShortsQuote(payload) {
     ${(payload.notes || []).map((item) => `<div class="shorts-note">· ${esc(item)}</div>`).join("")}
   `;
   box.classList.remove("hidden");
+  const paramsToggle = box.querySelector(".shorts-params");
+  if (paramsToggle && !paramsToggle.dataset.toggleBound) {
+    paramsToggle.dataset.toggleBound = "1";
+    paramsToggle.addEventListener("toggle", () => {
+      try {
+        localStorage.setItem("shorts-root-params-open", paramsToggle.open ? "1" : "0");
+      } catch (_) { /* 隐私模式下忽略 */ }
+    });
+  }
 }
 
 async function queryShortsQuote() {

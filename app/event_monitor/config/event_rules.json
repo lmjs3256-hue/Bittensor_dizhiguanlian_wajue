@@ -415,6 +415,39 @@
       "supports_completion": true
     },
     {
+      "id": "mainnet_release",
+      "label": "主网上线新版本",
+      "event_type": "Bittensor 主网上线新版本",
+      "event_name": "GitHub.ProtocolRelease",
+      "description": "全网级：Bittensor 主链仓库发布正式 runtime 版本（非 prerelease）",
+      "summary": "全网 Bittensor 主网上线新版本：{tag}（模拟）",
+      "completed_summary": "",
+      "supports_completion": false,
+      "netuid_required": false
+    },
+    {
+      "id": "mainnet_candidate",
+      "label": "主网候选版本",
+      "event_type": "Bittensor 主网候选版本",
+      "event_name": "GitHub.ProtocolReleaseCandidate",
+      "description": "全网级：主链仓库发布 prerelease/proposed 候选版本，尚未正式上线",
+      "summary": "全网 Bittensor 主网候选版本：{tag}（尚未正式上线；模拟）",
+      "completed_summary": "",
+      "supports_completion": false,
+      "netuid_required": false
+    },
+    {
+      "id": "mainnet_commit",
+      "label": "主网代码更新",
+      "event_type": "Bittensor 主网代码更新",
+      "event_name": "GitHub.ProtocolCommit",
+      "description": "全网级：主链/官方核心库默认分支出现重要提交（版本、安全、关键修复等）",
+      "summary": "全网 Bittensor 主网代码更新：{repo}（模拟）",
+      "completed_summary": "",
+      "supports_completion": false,
+      "netuid_required": false
+    },
+    {
       "id": "address_transfer",
       "label": "地址监控 · 普通转账",
       "event_type": "普通转账",

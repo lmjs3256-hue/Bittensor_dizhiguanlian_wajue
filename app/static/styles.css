@@ -1370,7 +1370,11 @@ body.event-view h1 { margin-top:0; font-size:clamp(24px, 5vw, 32px); }
 /* -- 做空 root 参数表（1.0.44）------------------------------------------------
    链上实读与出厂回退必须视觉可区分；不新增固定色值，全部走主题变量。 */
 .shorts-params { border:1px solid var(--line); border-radius:12px; background:var(--bg); overflow:hidden; }
-.shorts-params-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:11px 14px; border-bottom:1px solid var(--line); }
+.shorts-params-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:11px 14px; border-bottom:1px solid var(--line); cursor:pointer; list-style:none; user-select:none; }
+.shorts-params-head::-webkit-details-marker { display:none; }
+.shorts-params-head::before { content:"▸"; color:var(--muted); font-size:12px; }
+.shorts-params[open] .shorts-params-head::before { content:"▾"; }
+.shorts-params-head:hover { background:var(--accent-soft); }
 .shorts-params-head h3 { margin:0; font-size:13px; color:var(--ink); }
 .shorts-params-head span { font-size:11px; color:var(--muted); }
 .shorts-params-group { padding:8px 14px 12px; border-bottom:1px solid var(--line); }

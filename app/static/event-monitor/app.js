@@ -1146,7 +1146,11 @@ function appendGithubDetail(container, event) {
   const files = Array.isArray(rawDetail.files) ? rawDetail.files : [];
   const section = document.createElement("section");
   section.className = "detail-section github-detail";
-  section.append(infoElement("h3", "", event.event_name === "GitHub.ReleasePublished" ? "GitHub 发布详情" : "GitHub 提交详情"));
+  const isRelease = event.event_name === "GitHub.ReleasePublished"
+    || event.event_name === "GitHub.ProtocolRelease"
+    || event.event_name === "GitHub.ProtocolReleaseCandidate";
+  const isProtocol = String(event.event_name || "").startsWith("GitHub.Protocol");
+  section.append(infoElement("h3", "", isRelease ? "GitHub 发布详情" : "GitHub 提交详情"));
 
   const progressPoints = Array.isArray(details.progress_points) ? details.progress_points : [];
   if (progressPoints.length) {
@@ -1168,19 +1172,22 @@ function appendGithubDetail(container, event) {
     ["文件数量", details.files_changed ?? files.length],
     ["代码行数", `+${details.additions ?? 0} / -${details.deletions ?? 0}`],
   ];
-  if (event.event_name === "GitHub.ReleasePublished") {
+  if (isRelease) {
     rows.splice(2, 2,
       ["版本标签", details.tag || "—"],
       ["发布名称", details.name || "—"],
-      ["是否预发布", details.prerelease ? "是" : "否"],
+      ["是否预发布", details.candidate ? "是（尚未正式上线）" : (details.prerelease ? "是" : "否")],
     );
+  }
+  if (isProtocol) {
+    rows.push(["事件范围", "全网级（无单一子网编号）"]);
   }
   for (const [label, value] of rows) {
     grid.append(infoElement("dt", "", label), infoElement("dd", "", String(value)));
   }
   section.append(grid);
 
-  const messageTitle = infoElement("h3", "github-subheading", event.event_name === "GitHub.ReleasePublished" ? "完整发布说明" : "完整提交说明");
+  const messageTitle = infoElement("h3", "github-subheading", isRelease ? "完整发布说明" : "完整提交说明");
   const message = String(details.message || raw.body || raw.list_item?.commit?.message || "GitHub 未返回文字说明");
   const messagePre = document.createElement("pre");
   messagePre.className = "github-message";

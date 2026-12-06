@@ -1261,6 +1261,12 @@ def _signal_summary(template: str, netuid: int, details: dict[str, Any] | None =
             text = text.replace(
                 placeholder, _mask_address(value) if value else "地址待核实"
             )
+    # 主网 GitHub 动态（1.0.45）：版本标签与仓库名是普通文本，不是地址，
+    # 不做掩码；缺省写「待核实」，禁止编造具体版本号。
+    for placeholder in ("{tag}", "{repo}", "{version}"):
+        if placeholder in text:
+            value = str(payload.get(placeholder.strip("{}")) or "").strip()
+            text = text.replace(placeholder, value or "待核实")
     return text.strip()[:300]
 
 
