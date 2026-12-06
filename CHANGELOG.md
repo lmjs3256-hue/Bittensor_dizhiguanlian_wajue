@@ -1,5 +1,18 @@
 # 变更记录
 
+## 1.0.41 · 治理权易主事件监控 · 2026-12-06
+
+### 背景（事实核实）
+
+Subtensor 的 `change_subnet_owner_if_needed`（v448 `lock.rs`）在子网满 1 年、领先 hotkey 单独超过 18% eligible alpha、且能解析到真实 coldkey 后，每个 epoch 自动改写 `SubnetOwner` / `SubnetOwnerHotkey`，并发出 `SubnetOwnerChanged { netuid, old_coldkey, new_coldkey }`。这就是"治理权挑战成功"的权威信号——不是投票提案，也不是冷键交换（后者是独立的恢复机制，目标冷键有活跃锁仓时反而会失败）。实测主网 runtime 498 的 metadata 含该事件，`HotkeyLock` 等存储已有真实数据。
+
+### 改动
+
+- 规则文件里的 `subnet_owner_changed` 从"子网所有者已变更"升级为 `SNx 子网治理权易主：旧 owner … → 新 owner …`，地址按头4+尾4掩码；事件自带 netuid，不做链上反查、不进 enrich 队列。
+- 字段缺失时摘要写"地址待核实"，不编造地址、也不退化成旧的笼统提示。
+- `_signal_summary` 加可选 `details` 参数，模拟信号可传 `old_coldkey` / `new_coldkey` 渲染掩码，方便测试；其他信号模板行为不变。
+- 回归测试 `test_subnet_owner_changed.py` 7 条，锁住真事件摘要、掩码、字段缺失兜底、模拟信号渲染与目录登记。
+
 ## 1.0.40 · 启动关旧进程、停止关全部进程 · 2026-12-04
 
 ### 现象与根因

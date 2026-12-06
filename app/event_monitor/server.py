@@ -1000,9 +1000,10 @@ class MonitorHandler(SimpleHTTPRequestHandler):
                 raise ValueError("simulation netuid 必须是整数") from exc
             if not 0 <= netuid <= 65535:
                 raise ValueError("simulation netuid 超出 u16 范围")
-        summary = _signal_summary(signal["summary"], netuid)
+        sim_details = body.get("details") or {}
+        summary = _signal_summary(signal["summary"], netuid, sim_details)
         delayed_summary = (
-            _signal_summary(signal.get("completed_summary", ""), netuid)
+            _signal_summary(signal.get("completed_summary", ""), netuid, sim_details)
             if signal.get("supports_completion") else ""
         )
         try:
@@ -1245,8 +1246,22 @@ def _first(query: dict[str, list[str]], key: str) -> str | None:
     return values[0] if values else None
 
 
-def _signal_summary(template: str, netuid: int) -> str:
-    return str(template or "").replace("{netuid}", str(netuid)).strip()[:300]
+def _signal_summary(template: str, netuid: int, details: dict[str, Any] | None = None) -> str:
+    """渲染模拟信号摘要；可选 details 用于把输入的 owner 地址按规则掩码。
+
+    治理权易主（SubnetOwnerChanged）这类信号需要在摘要里显示新旧 owner，
+    但完整地址不能出现在消息里（项目规则：地址一律头4+尾4）。没传地址时
+    留一个明确的「待核实」，不能编造地址。
+    """
+    text = str(template or "").replace("{netuid}", str(netuid))
+    payload = details or {}
+    for placeholder, key in (("{old_owner}", "old_coldkey"), ("{new_owner}", "new_coldkey")):
+        if placeholder in text:
+            value = str(payload.get(key) or payload.get(placeholder.strip("{}")) or "")
+            text = text.replace(
+                placeholder, _mask_address(value) if value else "地址待核实"
+            )
+    return text.strip()[:300]
 
 
 def _parse_netuids(value: Any) -> list[int]:

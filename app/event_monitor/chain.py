@@ -494,7 +494,19 @@ class ChainCollector:
         elif rule.get("id") in ("subnet_identity_set", "subnet_identity_removed") and netuid is not None:
             summary = f"SN{netuid} 身份信息已{('设置' if rule['id'].endswith('_set') else '移除')}，正在核验变更内容"
         elif rule.get("id") == "subnet_owner_changed" and netuid is not None:
-            summary = f"SN{netuid} 子网所有者已变更"
+            # Subtensor 的 change_subnet_owner_if_needed 在易主时发 SubnetOwnerChanged
+            # {netuid, old_coldkey, new_coldkey}，这是「治理权挑战成功」的权威信号：
+            # 事件自带 netuid（不用像冷键交换那样反查），摘要按规则第 39 条统一掩码。
+            old_owner = str(fields.get("old_coldkey") or "")
+            new_owner = str(fields.get("new_coldkey") or "")
+            if old_owner and new_owner:
+                summary = (
+                    f"SN{netuid} 子网治理权易主：旧 owner {mask_address(old_owner)} → "
+                    f"新 owner {mask_address(new_owner)}"
+                )
+            else:
+                # 字段解不出时不能编造地址，也不能只说「已变更」——明确标注待核实。
+                summary = f"SN{netuid} 子网治理权易主，新旧 owner 地址待核实"
         elif rule.get("id") == "subnet_owner_hotkey_set" and netuid is not None:
             summary = f"SN{netuid} 所有者热键已设置"
         elif rule.get("id") == "network_registration_queued":

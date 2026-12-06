@@ -1,11 +1,21 @@
 {
   "product": {
     "name": "Wallet Link · 事件监控",
-    "version": "1.0.40",
-    "released_at": "2026-12-04",
+    "version": "1.0.41",
+    "released_at": "2026-12-06",
     "status": "合并稳定版"
   },
   "releases": [
+    {
+      "version": "1.0.41",
+      "date": "2026-12-06",
+      "title": "治理权易主事件监控",
+      "changes": [
+        "SubnetOwnerChanged 事件摘要显示 SNx 与新旧 owner 掩码，作为治理权挑战成功的权威信号。",
+        "模拟信号支持传入 old_coldkey / new_coldkey 渲染掩码，完整地址不进摘要。",
+        "字段缺失时摘要标注地址待核实，不编造地址。"
+      ]
+    },
     {
       "version": "1.0.40",
       "date": "2026-12-04",

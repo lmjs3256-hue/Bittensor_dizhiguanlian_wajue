@@ -92,7 +92,7 @@
         "old_coldkey": 1,
         "new_coldkey": 2
       },
-      "summary_template": "子网所有者已变更",
+      "summary_template": "子网治理权易主：旧 owner 地址待核实 → 新 owner 地址待核实",
       "confidence": "high",
       "enrichment": "none"
     },
@@ -265,12 +265,12 @@
     },
     {
       "id": "subnet_owner_changed",
-      "label": "子网所有者变化",
+      "label": "子网治理权易主",
       "event_type": "子网所有者变化",
       "event_name": "SubtensorModule.SubnetOwnerChanged",
-      "description": "SubnetOwnerChanged：子网所有者账户发生变化",
-      "summary": "SN{netuid} 子网所有者已变更",
-      "completed_summary": "SN{netuid} 子网所有者变更已确认（模拟）",
+      "description": "SubnetOwnerChanged：链上 change_subnet_owner_if_needed 满足锁仓门槛后自动换 owner，这是治理权挑战成功的权威信号；摘要显示新旧 owner 掩码，详情可传 old_coldkey / new_coldkey",
+      "summary": "SN{netuid} 子网治理权易主：旧 owner {old_owner} → 新 owner {new_owner}",
+      "completed_summary": "SN{netuid} 子网治理权易主已确认：旧 owner {old_owner} → 新 owner {new_owner}（模拟）",
       "supports_completion": true
     },
     {
