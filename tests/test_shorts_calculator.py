@@ -25,6 +25,12 @@ def _u32s(*values: int) -> str:
     return "0x" + b"".join(struct.pack("<I", value) for value in values).hex()
 
 
+def _concat(*hex_values: str) -> str:
+    """Concatenate SCALE fields that each carry a 0x prefix, keeping a single prefix."""
+
+    return "0x" + "".join(value.removeprefix("0x") for value in hex_values)
+
+
 def _snapshot(tao_tao: float = 10_000, alpha: float = 1_000_000, used_tao: float = 0):
     return {
         "netuid": 64,
@@ -105,6 +111,40 @@ def test_decode_helpers_reject_truncated_values() -> None:
     assert shorts.decode_short_params("0x0102") is None
 
 
+def test_lending_params_decodes_all_five_root_fields_in_source_order() -> None:
+    """params.rs: min_notional u64 + apr/yield_margin/rate_cap/interval u32 = 24 bytes."""
+
+    raw = _concat(_u64(10 * shorts.RAO), _u32s(2000, 500, 20000, 1800))
+    assert shorts.decode_lending_params(raw) == dict(shorts.DEFAULT_LENDING_PARAMS)
+    custom = _concat(_u64(25 * shorts.RAO), _u32s(3000, 700, 25000, 900))
+    assert shorts.decode_lending_params(custom) == {
+        "min_notional": 25 * shorts.RAO,
+        "apr_bps": 3000,
+        "yield_margin_bps": 700,
+        "rate_cap_bps": 25000,
+        "charge_interval_blocks": 900,
+    }
+    assert shorts.decode_lending_params(raw[:20]) is None
+    assert shorts.decode_min_notional(raw) == 10 * shorts.RAO
+
+
+def test_long_params_and_work_budgets_decode_in_source_order() -> None:
+    assert shorts.decode_long_params(_u32s(10000, 100, 50400)) == dict(
+        shorts.DEFAULT_LONG_PARAMS
+    )
+    assert shorts.decode_long_params(_u32s(0, 500, 7200)) == {
+        "dump_cover_bps": 0,
+        "max_long_share_bps": 500,
+        "max_long_duration_blocks": 7200,
+    }
+    assert shorts.decode_work_budgets(_u32s(32, 16)) == dict(shorts.DEFAULT_WORK_BUDGETS)
+    assert shorts.decode_work_budgets(_u32s(7, 3)) == {
+        "max_charges_per_block": 7,
+        "max_expiries_per_block": 3,
+    }
+    assert shorts.decode_work_budgets("0x0102") is None
+
+
 def _fake_rpc(method: str, params: list) -> str:
     if method == "chain_getBlockHash":
         return "0x" + "cd" * 32
@@ -113,9 +153,13 @@ def _fake_rpc(method: str, params: list) -> str:
         shorts.storage_key(b"SubtensorModule", "SubnetTAO", 64): _u64(10_000 * shorts.RAO),
         shorts.storage_key(b"SubtensorModule", "SubnetAlphaIn", 64): _u64(1_000_000 * shorts.RAO),
         shorts.storage_key(b"Lending", "ShortParamsStore"): _u32s(40000, 100, 50400),
-        shorts.storage_key(b"Lending", "LendingParamsStore"): _u64(10 * shorts.RAO) + _u32s(2000, 500, 20000, 1800)[2:],
+        shorts.storage_key(b"Lending", "LongParamsStore"): _u32s(10000, 100, 50400),
+        shorts.storage_key(b"Lending", "LendingParamsStore"): _concat(_u64(10 * shorts.RAO), _u32s(2000, 500, 20000, 1800)),
+        shorts.storage_key(b"Lending", "WorkBudgetsStore"): _u32s(32, 16),
         shorts.storage_key(b"Lending", "ShortProceedsTotal", 64): _u64(50 * shorts.RAO),
         shorts.storage_key(b"Lending", "IsShortingEnabled"): "0x01",
+        shorts.storage_key(b"Lending", "IsLongingEnabled"): "0x00",
+        shorts.storage_key(b"Lending", "IsBuyLongingEnabled"): "0x00",
     }
     return values.get(key, "0x")
 
@@ -187,6 +231,77 @@ def test_shorts_quote_endpoint_returns_chain_snapshot(monkeypatch) -> None:
     assert payload["capacity"]["available_tao"] == pytest.approx(10_000 / 101 - 50, abs=1e-8)
 
 
+def test_quote_exposes_every_root_settable_parameter_with_source(monkeypatch) -> None:
+    """16 root-settable params: 3 switches + 3 short + 3 long + 5 lending + 2 budgets."""
+
+    monkeypatch.setattr(main_module, "_shorts_chain_rpc", _fake_rpc)
+    with TestClient(main_module.app) as client:
+        payload = client.post("/api/shorts/quote", json={"netuid": 64}).json()
+
+    params = {item["name"]: item for item in payload["root_parameters"]}
+    assert len(params) == 16
+    assert params["IsShortingEnabled"]["value"] is True
+    assert params["IsShortingEnabled"]["source"] == "chain"
+    assert params["IsLongingEnabled"]["value"] is False
+    assert params["max_short_share_bps"]["value"] == 100
+    assert params["min_notional"]["value"] == 10 * shorts.RAO
+    assert params["apr_bps"]["value"] == 2000
+    assert params["rate_cap_bps"]["value"] == 20000
+    assert params["charge_interval_blocks"]["value"] == 1800
+    assert params["max_long_share_bps"]["value"] == 100
+    assert params["max_charges_per_block"]["value"] == 32
+    assert all(item["source"] == "chain" for item in params.values())
+    assert all(item["setter"] for item in params.values())
+    assert payload["runtime_limits"]["max_charges_per_block"] == 64
+
+
+def test_root_parameters_fall_back_to_defaults_when_pallet_not_live(monkeypatch) -> None:
+    """未上线时每个参数都标 default，且明确提示，不能显示成链上为 0。"""
+
+    def rpc(method: str, params: list) -> str:
+        if method == "chain_getBlockHash":
+            return "0x" + "cd" * 32
+        key = params[0]
+        if key == shorts.storage_key(b"SubtensorModule", "SubnetTAO", 64):
+            return _u64(10_000 * shorts.RAO)
+        if key == shorts.storage_key(b"SubtensorModule", "SubnetAlphaIn", 64):
+            return _u64(1_000_000 * shorts.RAO)
+        return "0x"
+
+    monkeypatch.setattr(main_module, "_shorts_chain_rpc", rpc)
+    with TestClient(main_module.app) as client:
+        payload = client.post("/api/shorts/quote", json={"netuid": 64}).json()
+
+    assert payload["lending"]["live"] is False
+    assert all(item["source"] == "default" for item in payload["root_parameters"])
+    assert payload["group_sources"]["short"] == "default"
+    assert any("出厂值" in note for note in payload["notes"])
+
+
+def test_root_budgets_are_clamped_to_runtime_hard_limits(monkeypatch) -> None:
+    """Pallet::work_budgets() clamps stored budgets to runtime constants before use."""
+
+    def rpc(method: str, params: list) -> str:
+        if method == "chain_getBlockHash":
+            return "0x" + "cd" * 32
+        key = params[0]
+        values = {
+            shorts.storage_key(b"SubtensorModule", "SubnetTAO", 64): _u64(10_000 * shorts.RAO),
+            shorts.storage_key(b"SubtensorModule", "SubnetAlphaIn", 64): _u64(1_000_000 * shorts.RAO),
+            shorts.storage_key(b"Lending", "WorkBudgetsStore"): _u32s(500, 999),
+        }
+        return values.get(key, "0x")
+
+    monkeypatch.setattr(main_module, "_shorts_chain_rpc", rpc)
+    with TestClient(main_module.app) as client:
+        payload = client.post("/api/shorts/quote", json={"netuid": 64}).json()
+
+    params = {item["name"]: item for item in payload["root_parameters"]}
+    assert params["max_charges_per_block"]["value"] == 64
+    assert params["max_expiries_per_block"]["value"] == 16
+    assert params["max_charges_per_block"]["source"] == "chain"
+
+
 def test_shorts_quote_endpoint_rejects_bad_netuid(monkeypatch) -> None:
     monkeypatch.setattr(main_module, "_shorts_chain_rpc", _fake_rpc)
     with TestClient(main_module.app) as client:
@@ -214,12 +329,22 @@ def test_sidebar_entry_and_view_are_registered() -> None:
     assert 'id="shorts-query"' in html
     assert "function queryShortsQuote" in js
     assert '"events", "shorts", "method"' in js  # navigate 与初始 hash 都要认这个视图
+    assert "function renderShortsRootParams" in js  # 1.0.44 root 参数表
+    assert "function shortsParamValue" in js
+
+
+def test_root_parameter_table_styles_exist() -> None:
+    root = Path(__file__).resolve().parents[1]
+    css = (root / "app" / "static" / "styles.css").read_text(encoding="utf-8")
+    assert ".shorts-params" in css
+    assert ".shorts-param-source.chain" in css
+    assert ".shorts-param-source.default" in css
 
 
 def test_version_bump_and_docs_include_shorts_calculator() -> None:
     root = Path(__file__).resolve().parents[1]
     version = (root / "VERSION").read_text(encoding="utf-8").strip()
-    assert version == "1.0.43"
+    assert version == "1.0.44"
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     first = changelog.split("## ", 2)[1]
     assert first.startswith(version)

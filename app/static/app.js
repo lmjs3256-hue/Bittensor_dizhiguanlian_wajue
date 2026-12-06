@@ -303,6 +303,60 @@ function shortsNumber(value, digits = 4) {
   }).format(parsed);
 }
 
+function shortsParamValue(item) {
+  const value = item.value;
+  if (typeof value === "boolean") return value ? "开启" : "关闭";
+  if (value === null || value === undefined) return "未读到";
+  if (item.name === "min_notional") return `${shortsNumber(Number(value) / 1e9, 4)} TAO`;
+  if (item.name === "cover_bps" || item.name === "dump_cover_bps") {
+    return `${shortsNumber(Number(value) / 10000, 2)} 倍 (${shortsNumber(value, 0)} bps)`;
+  }
+  if (item.name.endsWith("_bps")) return `${shortsNumber(Number(value) / 100, 2)}% (${shortsNumber(value, 0)} bps)`;
+  if (item.name === "max_short_duration_blocks" || item.name === "max_long_duration_blocks") {
+    return `${shortsNumber(Number(value) / 7200, 2)} 天 (${shortsNumber(value, 0)} 块)`;
+  }
+  if (item.name === "charge_interval_blocks") {
+    return `${shortsNumber(Number(value) / 300, 2)} 小时 (${shortsNumber(value, 0)} 块)`;
+  }
+  return shortsNumber(value, 0);
+}
+
+function renderShortsRootParams(payload) {
+  const params = payload.root_parameters || [];
+  if (!params.length) return "";
+  const groups = [
+    { title: "开关（root 可直接开关）", setter: "switch" },
+    { title: "做空参数 · set_short_params", setter: "set_short_params" },
+    { title: "做多参数 · set_long_params", setter: "set_long_params" },
+    { title: "公共参数 · set_lending_params", setter: "set_lending_params" },
+    { title: "每块工作量 · set_work_budgets", setter: "set_work_budgets" },
+  ];
+  const sourceText = { chain: "链上实读", default: "出厂默认", unreadable: "读取失败·已回退" };
+  const rows = groups.map((group) => {
+    const items = params.filter((item) => item.setter === group.setter);
+    if (!items.length) return "";
+    return `<div class="shorts-params-group"><b>${esc(group.title)}</b>${items
+      .map((item) => {
+        const source = sourceText[item.source] || item.source;
+        return `<div class="shorts-param-row">
+          <span>${esc(item.label)}</span>
+          <span class="shorts-param-value">${esc(shortsParamValue(item))}</span>
+          <code>${esc(item.unit)}</code>
+          <span class="shorts-param-source ${esc(item.source)}">${esc(source)}</span>
+        </div>`;
+      })
+      .join("")}</div>`;
+  }).join("");
+  const limits = payload.runtime_limits || {};
+  const limitHint = limits.max_charges_per_block
+    ? `每块计息/到期硬上限 ${shortsNumber(limits.max_charges_per_block, 0)} / ${shortsNumber(limits.max_expiries_per_block, 0)} 笔（runtime 常量，非 root 参数）`
+    : "";
+  return `<div class="shorts-params">
+    <div class="shorts-params-head"><h3>Root 可调参数（只读）</h3><span>${esc(limitHint)}</span></div>
+    ${rows}
+  </div>`;
+}
+
 function renderShortsQuote(payload) {
   const box = $("#shorts-result");
   if (!box) return;
@@ -327,6 +381,7 @@ function renderShortsQuote(payload) {
       <span>已用额度：<b>${shortsNumber(lending.used_proceeds_tao, 4)} TAO</b></span>
       <span>使用率：<b>${shortsNumber(capacity.utilization_percent, 2)}%</b></span>
     </div>
+    ${renderShortsRootParams(payload)}
     <div class="shorts-grid">${cards([
       { label: "子网做空总额度", value: `${shortsNumber(capacity.total_cap_tao, 4)} TAO`, accent: true, hint: "已用 + 剩余 = 上限" },
       { label: "当前可做空额度", value: `${shortsNumber(capacity.available_tao, 4)} TAO`, accent: true, hint: "按链上已用额度扣除" },

@@ -1,5 +1,13 @@
 # 变更记录
 
+## 1.0.44 · 做空 Root 参数读取与展示 · 2026-12-06
+
+- 「做空额度计算」新增 **Root 可调参数表**：按 `params.rs` 源码字段顺序解码并显示全部 16 个 root/sudo 可设参数——3 个开关（做空/做多/买入做多）、`ShortParams` 3 项、`LongParams` 3 项、`LendingParams` 5 项、`WorkBudgets` 2 项，每项带中文名、当前值、单位、来源标记和对应 setter。
+- 区分「链上实读 / 出厂默认 / 读取失败已回退」，未上线时逐项标为出厂值，不把读不到当成链上为零；`WorkBudgets` 按 runtime 常量（计息 64 / 到期 16、每人最多 32 仓）clamp 后显示。
+- 修正一处真实缺陷：`state_getStorage` 返回空 `0x` 时旧判断会把未上线的 pallet 当成「链上已上线」，现统一按「无字节即不存在」判定。
+- 回归测试 `tests/test_shorts_calculator.py` +7 条（24 字节 `LendingParams` 解码顺序、长仓/预算解码、16 参数与来源、未上线回退、预算 clamp、前端参数表与样式）；全量 `pytest` 通过。
+- 参数口径仍为 PR #3379 / SPEC-v2.3，head `b0bfd1d8` 未变，机制未上线。
+
 ## 1.0.43 · 修复做空查询 503 · 2026-12-06
 
 - 修复「做空额度计算」每次查询都返回 503 的问题：根因是 `rpc_request_sync()` 返回完整 JSON-RPC 响应（含 `jsonrpc` / `id` / `result`），新接口直接把它当裸结果，导致 `chain_getBlockHash` 拿到的区块哈希是整个 dict，再作为 `state_getStorage` 的 hash 参数发出去，节点报 `invalid type: map, expected ... 32 bytes`。现在统一拆出 `result`，并把 RPC `error` 转成明确的中文错误。

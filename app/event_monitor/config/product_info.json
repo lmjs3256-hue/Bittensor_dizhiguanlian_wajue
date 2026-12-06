@@ -1,11 +1,20 @@
 {
   "product": {
     "name": "Wallet Link · 事件监控",
-    "version": "1.0.43",
+    "version": "1.0.44",
     "released_at": "2026-12-06",
     "status": "合并稳定版"
   },
   "releases": [
+    {
+      "version": "1.0.44",
+      "date": "2026-12-06",
+      "title": "做空 Root 参数读取与展示",
+      "changes": [
+        "按 params.rs 源码字段顺序解码全部 16 个 root/sudo 可设参数，逐项标注链上实读或出厂默认。",
+        "WorkBudgets 按 runtime 硬常量 clamp；空 0x 存储不再被误判为链上已上线。"
+      ]
+    },
     {
       "version": "1.0.43",
       "date": "2026-12-06",

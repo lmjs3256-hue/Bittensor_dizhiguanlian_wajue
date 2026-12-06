@@ -35,6 +35,70 @@ DEFAULT_SHORT_PARAMS: dict[str, int] = {
 }
 DEFAULT_MIN_NOTIONAL_RAO = 10 * RAO
 
+# All root/sudo-settable parameters of the Lending pallet (PR #3379). Field order and
+# types are transcribed verbatim from pallets/lending/src/params.rs at b0bfd1d8;
+# the storage names/QueryKind come from pallets/lending/src/lib.rs at the same commit.
+# SCALE decoding is positional, so an order change here silently reads wrong values.
+SHORT_PARAM_FIELDS = ("cover_bps", "max_short_share_bps", "max_short_duration_blocks")
+LONG_PARAM_FIELDS = ("dump_cover_bps", "max_long_share_bps", "max_long_duration_blocks")
+LENDING_PARAM_FIELDS = (
+    "min_notional",
+    "apr_bps",
+    "yield_margin_bps",
+    "rate_cap_bps",
+    "charge_interval_blocks",
+)
+WORK_BUDGET_FIELDS = ("max_charges_per_block", "max_expiries_per_block")
+
+DEFAULT_LONG_PARAMS: dict[str, int] = {
+    "dump_cover_bps": 10_000,
+    "max_long_share_bps": 100,
+    "max_long_duration_blocks": 50_400,
+}
+DEFAULT_LENDING_PARAMS: dict[str, int] = {
+    "min_notional": DEFAULT_MIN_NOTIONAL_RAO,
+    "apr_bps": 2_000,
+    "yield_margin_bps": 500,
+    "rate_cap_bps": 20_000,
+    "charge_interval_blocks": 1_800,
+}
+DEFAULT_WORK_BUDGETS: dict[str, int] = {
+    "max_charges_per_block": 32,
+    "max_expiries_per_block": 16,
+}
+# Runtime constants from runtime/src/lib.rs (not root-settable; clamps WorkBudgetsStore).
+RUNTIME_HARD_LIMITS: dict[str, int] = {
+    "max_charges_per_block": 64,
+    "max_expiries_per_block": 16,
+    "max_positions_per_holder": 32,
+}
+
+SWITCH_STORAGES = (
+    "IsShortingEnabled",
+    "IsLongingEnabled",
+    "IsBuyLongingEnabled",
+)
+
+# Chinese labels + units for the read-only parameter table in the UI.
+PARAM_DISPLAY: dict[str, tuple[str, str, str]] = {
+    "IsShortingEnabled": ("做空开关", "开关", "set_is_shorting_enabled"),
+    "IsLongingEnabled": ("做多开关", "开关", "set_is_longing_enabled"),
+    "IsBuyLongingEnabled": ("买入做多开关", "开关", "set_is_buy_longing_enabled"),
+    "cover_bps": ("抵押覆盖倍数", "bps（10000=1 倍）", "set_short_params"),
+    "max_short_share_bps": ("做空额度上限比例", "bps（100=1%）", "set_short_params"),
+    "max_short_duration_blocks": ("做空最长持仓", "区块（50400=7 天）", "set_short_params"),
+    "dump_cover_bps": ("做多砸盘覆盖", "bps（10000=1 倍）", "set_long_params"),
+    "max_long_share_bps": ("做多额度上限比例", "bps（100=1%）", "set_long_params"),
+    "max_long_duration_blocks": ("做多最长持仓", "区块（50400=7 天）", "set_long_params"),
+    "min_notional": ("最小开仓规模", "rao TAO（1e9=1 TAO）", "set_lending_params"),
+    "apr_bps": ("基准年化利率", "bps（2000=20%）", "set_lending_params"),
+    "yield_margin_bps": ("质押收益加成", "bps（500=5 个百分点）", "set_lending_params"),
+    "rate_cap_bps": ("利率封顶", "bps（20000=200%）", "set_lending_params"),
+    "charge_interval_blocks": ("计息间隔", "区块（1800≈4 小时）", "set_lending_params"),
+    "max_charges_per_block": ("每块计息数上限", "笔/区块", "set_work_budgets"),
+    "max_expiries_per_block": ("每块到期数上限", "笔/区块", "set_work_budgets"),
+}
+
 RpcCallable = Callable[[str, list[Any]], Any]
 
 
@@ -90,28 +154,74 @@ def decode_bool(value: Any) -> bool | None:
     return bool(raw[0]) if raw else None
 
 
-def decode_short_params(value: Any) -> dict[str, int] | None:
-    """Decode ShortParams { cover_bps: u32, max_short_share_bps: u32, max_short_duration_blocks: u32 }."""
-
+def _raw_bytes(value: Any) -> bytes | None:
     if value is None:
         return None
     try:
         raw = bytes.fromhex(str(value).removeprefix("0x"))
     except (TypeError, ValueError):
         return None
-    if len(raw) < 12:
+    return raw or None
+
+
+def _is_present(value: Any) -> bool:
+    """A storage is present only if it decoded to at least one byte.
+
+    An undeployed pallet may answer either null or an empty ``0x`` string; both must
+    mean "not on chain", otherwise we would claim Lending is live from an empty slot.
+    """
+
+    return _raw_bytes(value) is not None
+
+
+def decode_u32_tuple(value: Any, fields: tuple[str, ...]) -> dict[str, int] | None:
+    """Decode a SCALE struct made of consecutive little-endian u32 fields."""
+
+    raw = _raw_bytes(value)
+    if raw is None or len(raw) < 4 * len(fields):
         return None
-    names = ("cover_bps", "max_short_share_bps", "max_short_duration_blocks")
     return {
-        name: int.from_bytes(raw[offset : offset + 4], "little", signed=False)
-        for offset, name in zip((0, 4, 8), names)
+        name: int.from_bytes(raw[index * 4 : index * 4 + 4], "little", signed=False)
+        for index, name in enumerate(fields)
     }
 
 
-def decode_min_notional(value: Any) -> int | None:
-    """Decode LendingParams.min_notional (first field, u64 rao)."""
+def decode_short_params(value: Any) -> dict[str, int] | None:
+    """Decode ShortParams { cover_bps, max_short_share_bps, max_short_duration_blocks }."""
 
-    return decode_u64(value)
+    return decode_u32_tuple(value, SHORT_PARAM_FIELDS)
+
+
+def decode_long_params(value: Any) -> dict[str, int] | None:
+    """Decode LongParams { dump_cover_bps, max_long_share_bps, max_long_duration_blocks }."""
+
+    return decode_u32_tuple(value, LONG_PARAM_FIELDS)
+
+
+def decode_lending_params(value: Any) -> dict[str, int] | None:
+    """Decode LendingParams { min_notional: u64, then four u32 } — 24 bytes (params.rs)."""
+
+    raw = _raw_bytes(value)
+    if raw is None or len(raw) < 8 + 4 * (len(LENDING_PARAM_FIELDS) - 1):
+        return None
+    result = {"min_notional": int.from_bytes(raw[:8], "little", signed=False)}
+    for index, name in enumerate(LENDING_PARAM_FIELDS[1:], start=1):
+        offset = 8 + (index - 1) * 4
+        result[name] = int.from_bytes(raw[offset : offset + 4], "little", signed=False)
+    return result
+
+
+def decode_work_budgets(value: Any) -> dict[str, int] | None:
+    """Decode WorkBudgets { max_charges_per_block: u32, max_expiries_per_block: u32 }."""
+
+    return decode_u32_tuple(value, WORK_BUDGET_FIELDS)
+
+
+def decode_min_notional(value: Any) -> int | None:
+    """Backward-compatible: first field of LendingParams (u64 rao)."""
+
+    params = decode_lending_params(value)
+    return params["min_notional"] if params else None
 
 
 def _read_state(
@@ -149,21 +259,94 @@ def read_chain_snapshot(netuid: int, rpc: RpcCallable) -> dict[str, Any]:
     if not tao_rao or not alpha_rao:
         raise ValueError(f"SN{netuid} 没有可用的池子储备（TAO={tao_rao}, alpha={alpha_rao}）")
 
+    # Read every root-settable group. All four parameter structs are StorageValue<ValueQuery>
+    # and the three switches are StorageValue<bool, ValueQuery>, so on an undeployed pallet
+    # state_getStorage returns null — never treat that as "chain value is zero".
+    switch_raw = {
+        name: read(LENDING_PALLET, name, with_netuid=False) for name in SWITCH_STORAGES
+    }
     short_params_raw = read(LENDING_PALLET, "ShortParamsStore", with_netuid=False)
+    long_params_raw = read(LENDING_PALLET, "LongParamsStore", with_netuid=False)
     lending_params_raw = read(LENDING_PALLET, "LendingParamsStore", with_netuid=False)
+    work_budgets_raw = read(LENDING_PALLET, "WorkBudgetsStore", with_netuid=False)
     proceeds_raw = read(LENDING_PALLET, "ShortProceedsTotal")
-    switch_raw = read(LENDING_PALLET, "IsShortingEnabled", with_netuid=False)
 
-    params = decode_short_params(short_params_raw) or dict(DEFAULT_SHORT_PARAMS)
-    min_notional_rao = decode_min_notional(lending_params_raw) or DEFAULT_MIN_NOTIONAL_RAO
+    def resolve_group(
+        raw: Any, decoder: Callable[[Any], dict[str, int] | None], defaults: dict[str, int]
+    ) -> tuple[dict[str, int], str]:
+        decoded = decoder(raw)
+        if decoded is not None:
+            return decoded, "chain"
+        return dict(defaults), ("default" if not _is_present(raw) else "unreadable")
+
+    short_params, short_source = resolve_group(
+        short_params_raw, decode_short_params, DEFAULT_SHORT_PARAMS
+    )
+    long_params, long_source = resolve_group(long_params_raw, decode_long_params, DEFAULT_LONG_PARAMS)
+    lending_params, lending_source = resolve_group(
+        lending_params_raw, decode_lending_params, DEFAULT_LENDING_PARAMS
+    )
+    budgets, budget_source = resolve_group(
+        work_budgets_raw, decode_work_budgets, DEFAULT_WORK_BUDGETS
+    )
+    # Clamp exactly like Pallet::work_budgets() does with runtime constants.
+    for name, hard_max in RUNTIME_HARD_LIMITS.items():
+        if name in budgets:
+            budgets[name] = min(budgets[name], hard_max)
+
+    params = short_params  # calculation inputs keep their historical flat shape
+    min_notional_rao = lending_params["min_notional"]
     used_rao = decode_u64(proceeds_raw)
-    switch = decode_bool(switch_raw)
-    lending_live = any(value is not None for value in (short_params_raw, proceeds_raw, switch_raw))
+    switch = decode_bool(switch_raw["IsShortingEnabled"])
+
+    stored_groups = (
+        short_params_raw,
+        long_params_raw,
+        lending_params_raw,
+        work_budgets_raw,
+        proceeds_raw,
+        *switch_raw.values(),
+    )
+    lending_live = any(_is_present(value) for value in stored_groups)
+
+    # One entry per root-settable parameter: value + where it came from + setter name.
+    root_parameters: list[dict[str, Any]] = []
+
+    def add_group(group: dict[str, int], source: str) -> None:
+        for name, value in group.items():
+            label, unit, setter = PARAM_DISPLAY[name]
+            root_parameters.append(
+                {
+                    "name": name,
+                    "label": label,
+                    "value": value,
+                    "unit": unit,
+                    "source": source,
+                    "setter": setter,
+                }
+            )
+
+    for name in SWITCH_STORAGES:
+        value = decode_bool(switch_raw[name])
+        root_parameters.append(
+            {
+                "name": name,
+                "label": PARAM_DISPLAY[name][0],
+                "value": value,
+                "unit": PARAM_DISPLAY[name][1],
+                "source": "chain" if _is_present(switch_raw[name]) else "default",
+                "setter": PARAM_DISPLAY[name][2],
+            }
+        )
+    add_group(short_params, short_source)
+    add_group(long_params, long_source)
+    add_group(lending_params, lending_source)
+    add_group(budgets, budget_source)
 
     notes: list[str] = []
     if not lending_live:
         notes.append(
-            "Lending（PR #3379，计划 runtime 500）尚未在本链上线；额度按出厂参数估算，"
+            "Lending（PR #3379，计划 runtime 500）尚未在本链上线；所有 root 参数显示出厂值，"
             "已用额度按 0 计，仅供上线前评估。"
         )
     elif used_rao is None:
@@ -172,8 +355,15 @@ def read_chain_snapshot(netuid: int, rpc: RpcCallable) -> dict[str, Any]:
         notes.append("链上 IsShortingEnabled = false：开关只挡新开仓，已有仓位照常结算。")
     if switch is None and lending_live:
         notes.append("链上未读到 IsShortingEnabled，无法确认是否已开放新开仓。")
-    if decode_short_params(short_params_raw) is None:
+    if short_source != "chain":
         notes.append("链上未读到 ShortParams，使用出厂参数 max_short_share_bps=100 (1%)。")
+    for source, label in (
+        (lending_source, "LendingParams"),
+        (long_source, "LongParams"),
+        (budget_source, "WorkBudgets"),
+    ):
+        if source == "unreadable":
+            notes.append(f"链上 {label} 读取到无法解码的内容，已回退出厂值，请以链上为准。")
 
     return {
         "netuid": netuid,
@@ -186,6 +376,14 @@ def read_chain_snapshot(netuid: int, rpc: RpcCallable) -> dict[str, Any]:
         "used_proceeds_known": used_rao is not None,
         "shorting_enabled": switch,
         "lending_live": lending_live,
+        "root_parameters": root_parameters,
+        "group_sources": {
+            "short": short_source,
+            "long": long_source,
+            "lending": lending_source,
+            "work_budgets": budget_source,
+        },
+        "runtime_limits": dict(RUNTIME_HARD_LIMITS),
         "notes": notes,
     }
 
@@ -331,6 +529,9 @@ def quote(netuid: int, short_amount_tao: Any, snapshot: dict[str, Any]) -> dict[
             "alpha": _tao(alpha_rao),
             "spot_tao_per_alpha": _to_number(Decimal(tao_rao) / Decimal(alpha_rao)),
         },
+        "root_parameters": snapshot.get("root_parameters", []),
+        "group_sources": snapshot.get("group_sources", {}),
+        "runtime_limits": snapshot.get("runtime_limits", {}),
         "capacity": {
             "total_cap_tao": _tao(total_cap_rao),
             "available_tao": _tao(available_rao),

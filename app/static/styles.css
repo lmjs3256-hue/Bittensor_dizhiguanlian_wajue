@@ -1366,3 +1366,26 @@ body.event-view h1 { margin-top:0; font-size:clamp(24px, 5vw, 32px); }
 .shorts-rule li { color:var(--muted); line-height:1.75; margin-bottom:5px; }
 .shorts-rule b { color:var(--ink); }
 @media (max-width:700px) { .shorts-form { grid-template-columns:1fr; } .shorts-form button { width:100%; } }
+
+/* -- 做空 root 参数表（1.0.44）------------------------------------------------
+   链上实读与出厂回退必须视觉可区分；不新增固定色值，全部走主题变量。 */
+.shorts-params { border:1px solid var(--line); border-radius:12px; background:var(--bg); overflow:hidden; }
+.shorts-params-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:11px 14px; border-bottom:1px solid var(--line); }
+.shorts-params-head h3 { margin:0; font-size:13px; color:var(--ink); }
+.shorts-params-head span { font-size:11px; color:var(--muted); }
+.shorts-params-group { padding:8px 14px 12px; border-bottom:1px solid var(--line); }
+.shorts-params-group:last-child { border-bottom:0; }
+.shorts-params-group > b { display:block; margin:4px 0 8px; font-size:12px; color:var(--muted); }
+.shorts-param-row { display:grid; grid-template-columns:minmax(130px,1.2fr) minmax(110px,1fr) minmax(120px,1fr) auto; gap:10px; align-items:center; padding:6px 0; font-size:12px; border-top:1px dashed var(--line); }
+.shorts-param-row:first-of-type { border-top:0; }
+.shorts-param-row > span:first-child { color:var(--ink); }
+.shorts-param-row code { font-family:var(--mono); font-size:11px; color:var(--muted); overflow-wrap:anywhere; }
+.shorts-param-row .shorts-param-value { font-family:var(--mono); font-size:12px; color:var(--ink); overflow-wrap:anywhere; }
+.shorts-param-source { padding:2px 7px; border-radius:20px; border:1px solid var(--line); font-size:11px; white-space:nowrap; }
+.shorts-param-source.chain { border-color:var(--accent); color:var(--accent); }
+.shorts-param-source.default,
+.shorts-param-source.unreadable { color:var(--muted); }
+@media (max-width:700px) {
+  .shorts-param-row { grid-template-columns:1fr auto; gap:4px 10px; }
+  .shorts-param-row code { grid-column:1 / -1; }
+}
