@@ -2624,12 +2624,27 @@ def seed_profile(
 
 
 def _shorts_chain_rpc(method: str, params: list[Any]) -> Any:
-    """做空计算器复用共享主链连接，不另开 WebSocket（项目规则第 13 条）。"""
+    """做空计算器复用共享主链连接，不另开 WebSocket（项目规则第 13 条）。
+
+    ``rpc_request_sync`` 返回的是完整 JSON-RPC 响应（含 jsonrpc/id/result），
+    不是裸 result。事件监控侧统一用 ``_result()`` 拆壳；这里必须同样拆，
+    否则链上返回的区块哈希会被整个响应 dict 当作下一个请求的 hash 参数，
+    节点报 ``invalid type: map, expected ... 32 bytes``，查询必然 503（1.0.43）。
+    """
 
     gateway = get_shared_chain(CONFIG.rpc_url)
-    return gateway.rpc_request_sync(
+    response = gateway.rpc_request_sync(
         method, params, priority=PRIORITY_NORMAL, timeout=20
     )
+    if isinstance(response, dict):
+        error = response.get("error")
+        if error:
+            detail = error.get("message") if isinstance(error, dict) else str(error)
+            data = error.get("data") if isinstance(error, dict) else None
+            raise RuntimeError(f"{method} 链上查询失败：{detail}" + (f"（{data}）" if data else ""))
+        if "result" in response:
+            return response["result"]
+    return response
 
 
 @app.post("/api/shorts/quote")

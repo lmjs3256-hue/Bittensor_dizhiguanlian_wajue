@@ -1,5 +1,10 @@
 # 变更记录
 
+## 1.0.43 · 修复做空查询 503 · 2026-12-06
+
+- 修复「做空额度计算」每次查询都返回 503 的问题：根因是 `rpc_request_sync()` 返回完整 JSON-RPC 响应（含 `jsonrpc` / `id` / `result`），新接口直接把它当裸结果，导致 `chain_getBlockHash` 拿到的区块哈希是整个 dict，再作为 `state_getStorage` 的 hash 参数发出去，节点报 `invalid type: map, expected ... 32 bytes`。现在统一拆出 `result`，并把 RPC `error` 转成明确的中文错误。
+- 回归测试 `tests/test_shorts_calculator.py` +2 条：模拟真实 JSON-RPC 外壳走通端点查询、断言 `state_getStorage` 第二参数是 32 字节哈希字符串，并锁住 RPC 错误提示；全量 `pytest` 942 passed。
+
 ## 1.0.42 · 做空额度计算与价格冲击评估 · 2026-12-06
 
 ### 背景（事实核实）

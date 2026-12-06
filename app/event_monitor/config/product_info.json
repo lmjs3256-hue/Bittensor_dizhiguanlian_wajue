@@ -1,11 +1,20 @@
 {
   "product": {
     "name": "Wallet Link · 事件监控",
-    "version": "1.0.42",
+    "version": "1.0.43",
     "released_at": "2026-12-06",
     "status": "合并稳定版"
   },
   "releases": [
+    {
+      "version": "1.0.43",
+      "date": "2026-12-06",
+      "title": "修复做空查询 503",
+      "changes": [
+        "rpc_request_sync 返回完整 JSON-RPC 响应，必须拆出 result 再当区块哈希使用，修复做空额度计算每次查询返回 503。",
+        "RPC error 转成明确中文提示；Lending 未上线时仍可查询并按出厂参数估算。"
+      ]
+    },
     {
       "version": "1.0.42",
       "date": "2026-12-06",

@@ -60,7 +60,7 @@ def test_event_monitor_page_assets_and_proxy_are_merged(merged_client):
 
     版本断言跟随 VERSION 走。1.0.26（出站代理增强）曾只改 CHANGELOG/
     README/HTML 的 ?v=，漏改本测试与 product_info.json；1.0.27 首次补齐，
-    1.0.31 至 1.0.42 继续同步。1.0.42 起断言直接取 VERSION：静态资源漏改必须
+    1.0.31 至 1.0.43 继续同步。1.0.42 起断言直接取 VERSION：静态资源漏改必须
     报错，而不是把版本号硬编码在测试里、每次发版再手工追一遍。
     """
     client, _ = merged_client

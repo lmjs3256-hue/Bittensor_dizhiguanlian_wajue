@@ -1,4 +1,4 @@
-"""做空额度与价格冲击计算器回归测试（1.0.42）。
+"""做空额度与价格冲击计算器回归测试（1.0.42，1.0.43 补 RPC 拆壳回归）。
 
 公式必须跟 PR #3379 SPEC-v2.3 一致，不能混进已废弃的 PR #3211/#3268 口径：
 - 额度 ΣP ≤ T₀ × s / (1 + s)，默认 s=1%；
@@ -120,6 +120,56 @@ def _fake_rpc(method: str, params: list) -> str:
     return values.get(key, "0x")
 
 
+class _WrappedGateway:
+    """模拟 substrate-interface：rpc_request 返回完整 JSON-RPC 响应外壳。"""
+
+    def __init__(self, responder=None) -> None:
+        self.calls: list[tuple[str, list]] = []
+        self.responder = responder or _fake_rpc
+
+    def rpc_request_sync(self, method, params=None, *, priority, timeout=None):
+        call_params = list(params or [])
+        self.calls.append((method, call_params))
+        return {"jsonrpc": "2.0", "result": self.responder(method, call_params), "id": 1}
+
+
+def test_shorts_rpc_unwraps_jsonrpc_result_and_reports_errors(monkeypatch) -> None:
+    gateway = _WrappedGateway()
+    monkeypatch.setattr(main_module, "get_shared_chain", lambda url: gateway)
+    assert main_module._shorts_chain_rpc("chain_getBlockHash", []) == "0x" + "cd" * 32
+
+    class _ErrorGateway:
+        def rpc_request_sync(self, method, params=None, *, priority, timeout=None):
+            return {
+                "jsonrpc": "2.0",
+                "error": {"code": -32602, "message": "Invalid params"},
+                "id": 1,
+            }
+
+    monkeypatch.setattr(main_module, "get_shared_chain", lambda url: _ErrorGateway())
+    with pytest.raises(RuntimeError, match="Invalid params"):
+        main_module._shorts_chain_rpc("state_getStorage", ["0x00"])
+
+
+def test_shorts_quote_endpoint_accepts_wrapped_rpc_responses(monkeypatch) -> None:
+    """1.0.43 回归：不拆 JSON-RPC 外壳时区块哈希是 dict，节点直接 503。"""
+
+    gateway = _WrappedGateway()
+    monkeypatch.setattr(main_module, "get_shared_chain", lambda url: gateway)
+    with TestClient(main_module.app) as client:
+        response = client.post("/api/shorts/quote", json={"netuid": 64, "short_amount": 10})
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["lending"]["used_proceeds_tao"] == 50
+    assert payload["scenario"]["proceeds_tao"] == 10
+    storage_calls = [params for method, params in gateway.calls if method == "state_getStorage"]
+    assert storage_calls
+    assert all(
+        len(params) == 2 and params[1] == "0x" + "cd" * 32 for params in storage_calls
+    ), "state_getStorage 的第二个参数必须是 32 字节哈希字符串"
+
+
 def test_shorts_quote_endpoint_returns_chain_snapshot(monkeypatch) -> None:
     monkeypatch.setattr(main_module, "_shorts_chain_rpc", _fake_rpc)
     with TestClient(main_module.app) as client:
@@ -169,7 +219,7 @@ def test_sidebar_entry_and_view_are_registered() -> None:
 def test_version_bump_and_docs_include_shorts_calculator() -> None:
     root = Path(__file__).resolve().parents[1]
     version = (root / "VERSION").read_text(encoding="utf-8").strip()
-    assert version == "1.0.42"
+    assert version == "1.0.43"
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     first = changelog.split("## ", 2)[1]
     assert first.startswith(version)
