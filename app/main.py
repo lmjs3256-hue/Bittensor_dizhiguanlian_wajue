@@ -27,6 +27,7 @@ from . import license as license_mod
 from . import netinfo
 from . import remote_launch
 from . import settings_store
+from . import shorts as shorts_mod
 from . import taostats
 from .config import ROOT_DIR, database_path, settings
 from .event_monitor.default_watch import seed_default_subnet_watch
@@ -39,7 +40,9 @@ from .relation_config import DEFAULT_RELATION_DEPTH, MAX_RELATION_DEPTH
 from .validation import is_valid_ss58
 from .service import LinkService, SUBNET_OWNER_SOURCE, ScanBusyError
 from .shared_chain import (
+    PRIORITY_NORMAL,
     configure_shared_chain,
+    get_shared_chain,
     reset_shared_chain,
     shared_chain_stats,
     shutdown_shared_chain,
@@ -1083,6 +1086,13 @@ class SeedProfileInput(BaseModel):
 
     seed: str = Field(min_length=1, max_length=64)
     data_source: str = Field(default="taostats", pattern="^(local|taostats)$")
+
+
+class ShortsQuoteInput(BaseModel):
+    """做空额度计算：必填子网编号；做空额度留空时用当前剩余额度做场景。"""
+
+    netuid: int = Field(gt=0, le=65535)
+    short_amount: float | None = Field(default=None, ge=0, le=1_000_000_000)
 
 
 class RelationSyncInput(BaseModel):
@@ -2611,6 +2621,32 @@ def seed_profile(
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+def _shorts_chain_rpc(method: str, params: list[Any]) -> Any:
+    """做空计算器复用共享主链连接，不另开 WebSocket（项目规则第 13 条）。"""
+
+    gateway = get_shared_chain(CONFIG.rpc_url)
+    return gateway.rpc_request_sync(
+        method, params, priority=PRIORITY_NORMAL, timeout=20
+    )
+
+
+@app.post("/api/shorts/quote")
+def shorts_quote(payload: ShortsQuoteInput):
+    """只读查询子网做空额度与价格冲击，基于 PR #3379 SPEC-v2.3 口径。
+
+    未上线的 Lending 存储不会被当成 0：返回值里 ``lending.live`` 与 ``notes``
+    会明确标注“按出厂参数估算”。不发起任何交易、不写库。
+    """
+
+    try:
+        snapshot = shorts_mod.read_chain_snapshot(payload.netuid, _shorts_chain_rpc)
+        return shorts_mod.quote(payload.netuid, payload.short_amount, snapshot)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 - RPC 失败要给用户明确原因
+        raise HTTPException(503, f"链上查询失败：{exc}") from exc
 
 
 @app.post("/api/relations/jobs")

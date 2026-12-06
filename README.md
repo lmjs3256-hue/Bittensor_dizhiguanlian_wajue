@@ -1,6 +1,6 @@
 # Bittensor 地址关联挖掘工具
 
-版本：**1.0.41**
+版本：**1.0.42**
 
 这是一个以地址关联挖掘为主、同时集成 Bittensor 事件监控的本地工具。输入公开地址后，工具可以调用 Taostats 历史转账索引，或查询本地 SQLite 索引，查找最多十级（默认三级）的普通 TAO 转账和子网 stake 转移关系。左侧栏的「事件监控」入口继续提供链上事件、GitHub 进展、子网档案、优先级、导出和运行日志；两边共享同一份已知地址资料，但事件监控名单默认独立为空。
 
@@ -16,6 +16,13 @@
 > **第一次使用？** 直接看 **[使用说明.md](使用说明.md)**（或双击文件夹里的 `使用说明.html`，离线可看）：从装 Python 到导出地址的完整步骤、界面说明和常见问题都在里面。已经配好环境的话，双击 `启动.cmd` 就能用。
 
 ## 已实现
+
+## 1.0.42 做空额度计算与价格冲击评估
+
+- 左侧栏新增「做空额度计算」：输入子网编号读取链上池子储备与借贷参数，显示子网做空总额度、当前剩余可做空额度、用满额度的价格冲击和所需抵押。
+- 可另填计划做空额度，评估卖出 alpha 数量、价格冲击、开仓后价格、自有 TAO 抵押，并对超过子网上限或低于 10 TAO 最小开仓规模给出明确警告。
+- 口径按 Subtensor PR #3379「Lending」的 `SPEC-v2.3.md` 草案：额度 `ΣP ≤ T₀×s/(1+s)`（默认 s=1%）、抵押 `C+P ≥ 4×max(P, q×spot)`、冲击 `(1−P/T₀)²`。未上线时明确标注“按出厂参数估算”，不把读不到当成链上为零。
+- 事件监控的做空开关探测追加 `Lending.IsShortingEnabled`，兼容正式上线后的 pallet 名。
 
 ## 1.0.41 治理权易主事件监控
 
@@ -469,6 +476,12 @@
 | `WALLET_LINK_EVENT_GITHUB_POLL_SECONDS` | `300` | GitHub 轮询间隔 |
 | `WALLET_LINK_EVENT_PROFILE_SYNC_SECONDS` | `604800` | 子网档案自动校对间隔 |
 | `GITHUB_TOKEN` | 空 | GitHub 只读 Token；不配置时使用匿名低频模式 |
+
+### 做空额度计算接口（1.0.42）
+
+- `POST /api/shorts/quote`：请求体 `{"netuid": 64, "short_amount": 10}`；`short_amount` 可省略，省略时按当前剩余额度生成场景。
+- 返回 `capacity`（子网上限、剩余额度、用满额度的冲击与抵押）、`scenario`（本次额度的冲击与抵押）和 `lending`（链上开关、已用额度、实际参数、是否已上线）；只读，不发交易、不写库。
+- 数据来自共享主链连接的 `state_getStorage`：`SubtensorModule.SubnetTAO` / `SubnetAlphaIn`，以及 `Lending.ShortParamsStore` / `LendingParamsStore` / `ShortProceedsTotal` / `IsShortingEnabled`。
 
 ## 快速开始
 **普通用户（推荐，无需命令行）**

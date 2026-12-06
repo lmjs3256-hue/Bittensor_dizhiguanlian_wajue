@@ -1,5 +1,19 @@
 # 变更记录
 
+## 1.0.42 · 做空额度计算与价格冲击评估 · 2026-12-06
+
+### 背景（事实核实）
+
+做空机制仍未上线主网：taostats 2026-11-17 页面描述的是已被取代的 PR #3268（25% LTV、1 年期、100% 年息、15% 价格带），而 2026-12-02 新开的 PR #3379「Lending」才是一套重写的设计，截至 2026-12-05 仍是 draft、未合并，计划 runtime 500、三个开关默认关闭。本项目按 #3379 在 commit `b0bfd1d8` 的 `SPEC-v2.3.md` 实现：额度上限 `ΣP ≤ T₀ × s / (1 + s)`（默认 `s=1%`，即池子 TAO 的 1/101），抵押 `C+P ≥ M×max(P, q×spot)`（默认 `M=4`），价格冲击 `spot_after/spot_before ≈ (1 − P/T₀)²`。
+
+### 改动
+
+- 左侧栏新增「做空额度计算」：输入子网编号读取 `SubtensorModule.SubnetTAO` / `SubnetAlphaIn` 与 `Lending` 的 `ShortParamsStore` / `LendingParamsStore` / `ShortProceedsTotal` / `IsShortingEnabled`，给出子网上限、当前剩余额度、用满额度的价格冲击和所需抵押。
+- 可另填计划做空额度，独立评估卖出 alpha 数量、价格冲击、开仓后价格、自有 TAO 抵押与超限 / 低于 10 TAO 最小规模的警告。未上线的存储明确标注“按出厂参数估算”，不把“读不到”当成“链上为零”。
+- 新增只读接口 `POST /api/shorts/quote`；复用共享主链连接，不发交易、不写库。
+- 事件监控的做空开关探测候选追加 PR #3379 正式开关 `Lending.IsShortingEnabled`，避免上线后仍只查旧 pallet；`0x00` 也能正确识别为“已读取但关闭”。
+- 回归测试 `tests/test_shorts_calculator.py` 12 条 + `test_shorts_enabled.py` +1 条，锁住公式、存储键、RPC 快照、接口与侧栏注册；全量 `pytest` 940 passed。
+
 ## 1.0.41 · 治理权易主事件监控 · 2026-12-06
 
 ### 背景（事实核实）

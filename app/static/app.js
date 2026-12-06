@@ -294,6 +294,96 @@ function formatTao(value, suffix = false) {
   return suffix ? `${formatted} TAO` : formatted;
 }
 
+function shortsNumber(value, digits = 4) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return "-";
+  return new Intl.NumberFormat("zh-CN", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: digits,
+  }).format(parsed);
+}
+
+function renderShortsQuote(payload) {
+  const box = $("#shorts-result");
+  if (!box) return;
+  const capacity = payload.capacity || {};
+  const scenario = payload.scenario || {};
+  const lending = payload.lending || {};
+  const warnings = [...(scenario.warnings || []), ...(capacity.warnings || [])];
+  const switchText = lending.shorting_enabled === true ? "已开启"
+    : lending.shorting_enabled === false ? "已关闭" : "未读到";
+  const stateText = lending.live ? "链上已上线" : "未上线（按出厂参数估算）";
+  const cards = (items) => items.map((item) => `
+    <div class="shorts-card${item.accent ? " accent" : ""}">
+      <span>${esc(item.label)}</span><b>${esc(item.value)}</b>
+      ${item.hint ? `<small>${esc(item.hint)}</small>` : ""}
+    </div>`).join("");
+
+  box.innerHTML = `
+    <div class="shorts-state">
+      <span>SN<b>${esc(payload.netuid)}</b></span>
+      <span>Lending：<b>${esc(stateText)}</b></span>
+      <span>做空开关：<b>${esc(switchText)}</b></span>
+      <span>已用额度：<b>${shortsNumber(lending.used_proceeds_tao, 4)} TAO</b></span>
+      <span>使用率：<b>${shortsNumber(capacity.utilization_percent, 2)}%</b></span>
+    </div>
+    <div class="shorts-grid">${cards([
+      { label: "子网做空总额度", value: `${shortsNumber(capacity.total_cap_tao, 4)} TAO`, accent: true, hint: "已用 + 剩余 = 上限" },
+      { label: "当前可做空额度", value: `${shortsNumber(capacity.available_tao, 4)} TAO`, accent: true, hint: "按链上已用额度扣除" },
+      { label: "用满额度预计跌幅", value: `${shortsNumber(capacity.price_impact_percent, 4)}%`, hint: "开仓后价格 " + shortsNumber(capacity.spot_after, 8) + " TAO/alpha" },
+      { label: "用满额度需抵押", value: `${shortsNumber(capacity.collateral_tao, 4)} TAO`, hint: "卖出所得 + 自有抵押 ≥ 4 × 借出 alpha 估值" },
+    ])}</div>
+    <div class="shorts-grid">${cards([
+      { label: scenario.source === "input" ? "本次做空额度" : "默认场景（剩余额度）", value: `${shortsNumber(scenario.proceeds_tao, 4)} TAO` },
+      { label: "本次价格冲击", value: `${shortsNumber(scenario.price_impact_percent, 4)}%`, accent: true, hint: "价格 " + shortsNumber(scenario.spot_tao_per_alpha, 8) + " → " + shortsNumber(scenario.spot_after, 8) + " TAO/alpha" },
+      { label: "铸造并卖出的 alpha", value: `${shortsNumber(scenario.minted_alpha, 4)} α` },
+      { label: "本次需自有抵押", value: `${shortsNumber(scenario.collateral_tao, 4)} TAO`, hint: "开仓后固定，不能追加" },
+    ])}</div>
+    ${warnings.length ? `<div class="shorts-note shorts-warn">${warnings.map((item) => `· ${esc(item)}`).join("<br>")}</div>` : ""}
+    ${(payload.notes || []).map((item) => `<div class="shorts-note">· ${esc(item)}</div>`).join("")}
+  `;
+  box.classList.remove("hidden");
+}
+
+async function queryShortsQuote() {
+  const button = $("#shorts-query");
+  const netuid = Number($("#shorts-netuid")?.value || "");
+  const amountRaw = String($("#shorts-amount")?.value || "").trim();
+  if (!Number.isInteger(netuid) || netuid < 1 || netuid > 65535) {
+    toast("请输入 1–65535 之间的子网编号。", true);
+    return;
+  }
+  const body = { netuid };
+  if (amountRaw !== "") {
+    const amount = Number(amountRaw);
+    if (!Number.isFinite(amount) || amount < 0) {
+      toast("做空额度必须是大于等于 0 的数字。", true);
+      return;
+    }
+    body.short_amount = amount;
+  }
+  if (!button) return;
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = "查询中…";
+  try {
+    const response = await fetch("/api/shorts/quote", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || `查询失败（HTTP ${response.status}）`);
+    renderShortsQuote(data);
+    toast(`SN${netuid} 做空额度计算完成。`);
+  } catch (error) {
+    toast(`查询失败：${error.message}`, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = original;
+  }
+}
+
 function libraryName(label, category) {
   const name = String(label || category || "未命名").trim();
   return name.endsWith("地址库") ? name : `${name}地址库`;
@@ -1046,7 +1136,7 @@ function navigate(view, updateHash = true) {
     document.querySelector(".nav.active")?.scrollIntoView({ block: "nearest", inline: "center" });
   }
   document.body.classList.toggle("event-view", view === "events");
-  ["scan", "history", "library", "events", "method", "release"].forEach((name) => {
+  ["scan", "history", "library", "events", "shorts", "method", "release"].forEach((name) => {
     $(`#view-${name}`).classList.toggle("hidden", name !== view);
   });
   const eventFrame = $("#event-monitor-frame");
@@ -6082,6 +6172,13 @@ $("#keypool-new-key").addEventListener("keydown", (event) => {
 $("#toggle-api-key").addEventListener("click", () => setApiKeyFolded(state.apiKeyBodyOpen));
 $("#run-scan").addEventListener("click", () => runRelations(false));
 $("#query-seed-profile")?.addEventListener("click", querySeedProfileOnly);
+$("#shorts-query")?.addEventListener("click", queryShortsQuote);
+$("#shorts-amount")?.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") queryShortsQuote();
+});
+$("#shorts-netuid")?.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") queryShortsQuote();
+});
 // 远程面板折叠/展开（状态记在 localStorage，见 setRemoteFolded）。
 // 「你的名字」：输入即存（不需要"保存"按钮，改完立刻生效）。
 // 说明：这个名字只决定"查询记录归谁看"，不是权限；地址库仍全机共享。
@@ -6893,7 +6990,7 @@ $("#copy-machine").addEventListener("click", async () => {
   applyLicenseStatus(status);
   if (!status.licensed) return; // 未激活时只留激活页，不请求业务接口
   const initialView = String(location.hash || "").replace("#", "");
-  if (["history", "library", "events", "method", "release"].includes(initialView)) {
+  if (["history", "library", "events", "shorts", "method", "release"].includes(initialView)) {
     navigate(initialView, false);
   }
   loadOverview();

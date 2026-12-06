@@ -37,6 +37,25 @@ class ShortsStorageProbeTests(unittest.TestCase):
         self.assertEqual(SHORTS_ENABLED_STORAGE_CANDIDATES[0], "ShortsEnabled")
         self.assertGreaterEqual(len(SHORTS_ENABLED_STORAGE_CANDIDATES), 2)
 
+    def test_pr3379_lending_switch_is_probed_with_its_own_pallet(self) -> None:
+        """1.0.42：PR #3379 的正式开关在 Lending pallet，不能只查 SubtensorModule。
+
+        若仍按 SubtensorModule 拼 key，做空上线后巡检会一直看不到开关翻转。
+        """
+
+        from app.event_monitor.chain import _twox128
+
+        official = "Lending.IsShortingEnabled"
+        self.assertIn(official, SHORTS_ENABLED_STORAGE_CANDIDATES)
+        expected = "0x" + (_twox128(b"Lending") + _twox128(b"IsShortingEnabled")).hex()
+
+        def rpc(method: str, params: list) -> str | None:
+            return _scale_bool(True) if params[0] == expected else None
+
+        enabled, storage = _scan_shorts_enabled_http(rpc, "0x" + "d" * 64)
+        self.assertTrue(enabled)
+        self.assertEqual(storage, official)
+
     def test_all_absent_returns_none(self) -> None:
         enabled, storage = _scan_shorts_enabled_http(lambda *args: None, "0x" + "a" * 64)
         self.assertIsNone(enabled)

@@ -1346,3 +1346,23 @@ body.event-view h1 { margin-top:0; font-size:clamp(24px, 5vw, 32px); }
   background:var(--bg); color:var(--ink); outline:0; font-size:12px;
 }
 .book-panel .book-quick-search input:focus { border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
+
+/* -- 做空额度计算（1.0.42）-------------------------------------------------
+   所有颜色都走主题变量，深灰/护眼主题下不出现白底卡片。 */
+.shorts-form { display:grid; grid-template-columns:minmax(150px,1fr) minmax(220px,1.4fr) auto; gap:12px; align-items:end; }
+.shorts-form label { min-width:0; }
+.shorts-result { margin-top:18px; display:grid; gap:12px; }
+.shorts-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:12px; }
+.shorts-card { border:1px solid var(--line); border-radius:12px; background:var(--bg); padding:12px 14px; }
+.shorts-card span { display:block; color:var(--muted); font-size:12px; }
+.shorts-card b { display:block; margin-top:5px; font-family:var(--mono); font-size:17px; overflow-wrap:anywhere; }
+.shorts-card small { display:block; color:var(--muted); font-size:11px; line-height:1.5; margin-top:6px; }
+.shorts-card.accent b { color:var(--accent); }
+.shorts-state { display:flex; flex-wrap:wrap; gap:8px 16px; font-size:12px; color:var(--muted); }
+.shorts-state b { color:var(--ink); font-family:var(--mono); }
+.shorts-note { border:1px solid var(--line); border-radius:10px; background:var(--bg); padding:10px 13px; font-size:12px; color:var(--muted); line-height:1.7; }
+.shorts-warn { border-color:var(--warn); background:var(--warn-soft); color:var(--warn); }
+.shorts-rule ul { margin:8px 0 0; padding-left:20px; }
+.shorts-rule li { color:var(--muted); line-height:1.75; margin-bottom:5px; }
+.shorts-rule b { color:var(--ink); }
+@media (max-width:700px) { .shorts-form { grid-template-columns:1fr; } .shorts-form button { width:100%; } }

@@ -1,0 +1,178 @@
+"""做空额度与价格冲击计算器回归测试（1.0.42）。
+
+公式必须跟 PR #3379 SPEC-v2.3 一致，不能混进已废弃的 PR #3211/#3268 口径：
+- 额度 ΣP ≤ T₀ × s / (1 + s)，默认 s=1%；
+- 抵押 C + P ≥ M × max(P, q × spot)，默认 M=4；
+- 价格冲击 spot_after/spot_before ≈ (1 − P/T₀)²。
+"""
+from __future__ import annotations
+
+import struct
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+import app.main as main_module
+from app import shorts
+
+
+def _u64(value: int) -> str:
+    return "0x" + struct.pack("<Q", value).hex()
+
+
+def _u32s(*values: int) -> str:
+    return "0x" + b"".join(struct.pack("<I", value) for value in values).hex()
+
+
+def _snapshot(tao_tao: float = 10_000, alpha: float = 1_000_000, used_tao: float = 0):
+    return {
+        "netuid": 64,
+        "block_hash": "0x" + "ab" * 32,
+        "tao_rao": int(tao_tao * shorts.RAO),
+        "alpha_rao": int(alpha * shorts.RAO),
+        "params": dict(shorts.DEFAULT_SHORT_PARAMS),
+        "min_notional_rao": shorts.DEFAULT_MIN_NOTIONAL_RAO,
+        "used_proceeds_rao": int(used_tao * shorts.RAO),
+        "used_proceeds_known": True,
+        "shorting_enabled": True,
+        "lending_live": True,
+        "notes": [],
+    }
+
+
+def test_twox128_matches_event_monitor_hasher() -> None:
+    from app.event_monitor.chain import _twox128
+
+    assert shorts.twox128(b"SubtensorModule") == _twox128(b"SubtensorModule")
+    key = shorts.storage_key(b"SubtensorModule", "SubnetTAO", 64)
+    assert key.endswith("4000")  # u16 little-endian 64
+    assert len(key) == 2 + 32 * 2 + 4
+
+
+def test_capacity_uses_lift_cap_formula_not_naive_one_percent() -> None:
+    quote = shorts.quote(64, None, _snapshot())
+    # T₀/101 = 99.00990099 TAO；直接取 T₀×1% = 100 TAO 是错的。
+    assert quote["capacity"]["total_cap_tao"] == pytest.approx(10_000 / 101, abs=1e-8)
+    assert quote["capacity"]["available_tao"] == pytest.approx(10_000 / 101, abs=1e-8)
+    assert quote["capacity"]["price_impact_percent"] == pytest.approx(1.9703, abs=0.001)
+    assert quote["scenario"]["source"] == "available"
+
+
+def test_used_proceeds_reduce_available_headroom() -> None:
+    quote = shorts.quote(64, None, _snapshot(used_tao=20))
+    assert quote["capacity"]["available_tao"] == pytest.approx(10_000 / 101 - 20, abs=1e-8)
+    assert quote["capacity"]["utilization_percent"] == pytest.approx(20 / (10_000 / 101) * 100, abs=0.01)
+    assert quote["lending"]["used_proceeds_tao"] == 20
+
+
+def test_input_scenario_impact_collateral_and_warnings() -> None:
+    quote = shorts.quote(64, 10, _snapshot())
+    scenario = quote["scenario"]
+    assert scenario["source"] == "input"
+    assert scenario["proceeds_tao"] == 10
+    # q = P·A/(T−P) = 10 × 1,000,000 / 9,990 ≈ 1001.001 alpha
+    assert scenario["minted_alpha"] == pytest.approx(1001.001, abs=0.01)
+    assert scenario["price_impact_percent"] == pytest.approx(0.1996, abs=0.001)
+    # C = 4 × q·spot − P ≈ 30.04 TAO
+    assert scenario["collateral_tao"] == pytest.approx(30.04, abs=0.05)
+    assert scenario["warnings"] == []
+
+
+def test_over_cap_and_below_min_notional_are_explicit() -> None:
+    quote = shorts.quote(64, 500, _snapshot(used_tao=90))
+    warnings = " ".join(quote["scenario"]["warnings"])
+    assert "超过子网上限" in warnings
+    small = shorts.quote(64, 1, _snapshot())
+    assert any("最小开仓规模" in item for item in small["scenario"]["warnings"])
+
+
+def test_chain_params_override_defaults() -> None:
+    snapshot = _snapshot()
+    snapshot["params"] = {**shorts.DEFAULT_SHORT_PARAMS, "max_short_share_bps": 200}
+    quote = shorts.quote(64, None, snapshot)
+    assert quote["capacity"]["total_cap_tao"] == pytest.approx(10_000 / 51, abs=1e-8)
+
+
+def test_decode_helpers_reject_truncated_values() -> None:
+    assert shorts.decode_u64("0x0100") is None
+    assert shorts.decode_u64(_u64(7)) == 7
+    assert shorts.decode_bool("0x00") is False
+    assert shorts.decode_bool(None) is None
+    assert shorts.decode_short_params(_u32s(40000, 100, 50400)) == dict(
+        shorts.DEFAULT_SHORT_PARAMS
+    )
+    assert shorts.decode_short_params("0x0102") is None
+
+
+def _fake_rpc(method: str, params: list) -> str:
+    if method == "chain_getBlockHash":
+        return "0x" + "cd" * 32
+    key = params[0]
+    values = {
+        shorts.storage_key(b"SubtensorModule", "SubnetTAO", 64): _u64(10_000 * shorts.RAO),
+        shorts.storage_key(b"SubtensorModule", "SubnetAlphaIn", 64): _u64(1_000_000 * shorts.RAO),
+        shorts.storage_key(b"Lending", "ShortParamsStore"): _u32s(40000, 100, 50400),
+        shorts.storage_key(b"Lending", "LendingParamsStore"): _u64(10 * shorts.RAO) + _u32s(2000, 500, 20000, 1800)[2:],
+        shorts.storage_key(b"Lending", "ShortProceedsTotal", 64): _u64(50 * shorts.RAO),
+        shorts.storage_key(b"Lending", "IsShortingEnabled"): "0x01",
+    }
+    return values.get(key, "0x")
+
+
+def test_shorts_quote_endpoint_returns_chain_snapshot(monkeypatch) -> None:
+    monkeypatch.setattr(main_module, "_shorts_chain_rpc", _fake_rpc)
+    with TestClient(main_module.app) as client:
+        response = client.post("/api/shorts/quote", json={"netuid": 64, "short_amount": 10})
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["netuid"] == 64
+    assert payload["lending"]["live"] is True
+    assert payload["lending"]["shorting_enabled"] is True
+    assert payload["lending"]["used_proceeds_tao"] == 50
+    assert payload["lending"]["params"]["cover_bps"] == 40_000
+    assert payload["scenario"]["source"] == "input"
+    assert payload["scenario"]["proceeds_tao"] == 10
+    assert payload["capacity"]["available_tao"] == pytest.approx(10_000 / 101 - 50, abs=1e-8)
+
+
+def test_shorts_quote_endpoint_rejects_bad_netuid(monkeypatch) -> None:
+    monkeypatch.setattr(main_module, "_shorts_chain_rpc", _fake_rpc)
+    with TestClient(main_module.app) as client:
+        response = client.post("/api/shorts/quote", json={"netuid": 0})
+    assert response.status_code == 422
+
+
+def test_shorts_quote_endpoint_reports_missing_pool(monkeypatch) -> None:
+    def rpc(method: str, params: list) -> str:
+        return "0x" + "cd" * 32 if method == "chain_getBlockHash" else "0x"
+
+    monkeypatch.setattr(main_module, "_shorts_chain_rpc", rpc)
+    with TestClient(main_module.app) as client:
+        response = client.post("/api/shorts/quote", json={"netuid": 999})
+    assert response.status_code == 422
+    assert "没有可用的池子储备" in response.json()["detail"]
+
+
+def test_sidebar_entry_and_view_are_registered() -> None:
+    root = Path(__file__).resolve().parents[1]
+    html = (root / "app" / "templates" / "index.html").read_text(encoding="utf-8")
+    js = (root / "app" / "static" / "app.js").read_text(encoding="utf-8")
+    assert 'data-nav="shorts"' in html
+    assert 'id="view-shorts"' in html
+    assert 'id="shorts-query"' in html
+    assert "function queryShortsQuote" in js
+    assert '"events", "shorts", "method"' in js  # navigate 与初始 hash 都要认这个视图
+
+
+def test_version_bump_and_docs_include_shorts_calculator() -> None:
+    root = Path(__file__).resolve().parents[1]
+    version = (root / "VERSION").read_text(encoding="utf-8").strip()
+    assert version == "1.0.42"
+    changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    first = changelog.split("## ", 2)[1]
+    assert first.startswith(version)
+    assert "做空额度计算" in first
+    for name in ("README.md", "使用说明.md", "使用说明.html", "docs/项目规则.md"):
+        assert "做空额度计算" in (root / name).read_text(encoding="utf-8"), name

@@ -58,11 +58,14 @@ EMISSION_SPLIT_LABELS = ((2, "owner"), (3, "validators"), (4, "miners"))
 # 五槽权重任一变化小于 0.01 个百分点时视为链上舍入噪声，不推送（1.0.35）。
 EMISSION_NOISE_THRESHOLD_PERCENT = 0.01
 # 做空机制上线：全网治理开关，官方尚未定稿，多候选名兜底探测（1.0.35）。
-# 出处：PR #3268 / taostats protocol-changes（Shorts and longs）。
+# 旧候选来自 PR #3268；1.0.42 起追加 PR #3379 的正式开关
+# ``Lending.IsShortingEnabled``（pallet 名带点号时在 _scan_shorts_enabled_http
+# 里拆成 pallet/storage，不能只按 SubtensorModule 前缀去读）。
 SHORTS_ENABLED_STORAGE_CANDIDATES = (
     "ShortsEnabled",
     "ShortingEnabled",
     "ShortEnabled",
+    "Lending.IsShortingEnabled",
 )
 SHORTS_ENABLED_CURSOR = "chain:shorts-enabled:v1"
 SHORTS_ENABLED_EVENT_NAME = "SubtensorModule.ShortsEnabled"
@@ -2284,12 +2287,18 @@ def _scan_shorts_enabled_http(rpc: Any, block_hash: str) -> tuple[bool | None, s
     None 表示当前 runtime 还没有该存储（未上线），调用方据此只建基线不推送。
     """
     for name in SHORTS_ENABLED_STORAGE_CANDIDATES:
-        key = "0x" + (_twox128(b"SubtensorModule") + _twox128(name.encode())).hex()
+        # 带点号的候选是「pallet.Storage」格式（PR #3379: Lending.IsShortingEnabled）。
+        pallet, _, storage_name = name.partition(".")
+        key = "0x" + (
+            _twox128(pallet.encode() if storage_name else b"SubtensorModule")
+            + _twox128((storage_name or pallet).encode())
+        ).hex()
         try:
             value = rpc("state_getStorage", [key, block_hash])
         except Exception:
             continue
-        if value:
+        # ValueQuery<bool> 关闭时也会存 0x00，不能因为 value 是假值就跳过。
+        if value is not None:
             try:
                 raw = bytes.fromhex(str(value).removeprefix("0x"))
                 if raw and raw[0] in (0, 1):

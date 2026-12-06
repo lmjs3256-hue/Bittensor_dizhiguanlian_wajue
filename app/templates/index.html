@@ -7,7 +7,7 @@
   <title>Bittensor 地址关联挖掘</title>
   <link rel="icon" href="data:,">
   <script>try { const saved = localStorage.getItem("wallet-link-theme"); const mode = saved || (localStorage.getItem("wallet-link-eye-mode") === "on" ? "warm" : "system"); if (mode === "warm") document.documentElement.dataset.theme = "eye"; else if (mode === "darkgray") document.documentElement.dataset.theme = "darkgray"; } catch (_) {}</script>
-  <link rel="stylesheet" href="/static/styles.css?v=1.0.41">
+  <link rel="stylesheet" href="/static/styles.css?v=1.0.42">
 </head>
 <body>
   <div class="license-gate hidden" id="license-gate">
@@ -49,6 +49,7 @@
         <button class="nav" data-nav="history">查询记录</button>
         <button class="nav" data-nav="library">已知地址库</button>
         <button class="nav" data-nav="events">事件监控</button>
+        <button class="nav" data-nav="shorts">做空额度计算</button>
         <button class="nav" data-nav="method">方法说明</button>
         <button class="nav" data-nav="release">更新日志</button>
       </nav>
@@ -307,6 +308,28 @@
         </section>
       </div>
 
+      <div id="view-shorts" class="hidden">
+        <section class="panel shorts-panel">
+          <div class="section-title"><div><span class="label">SHORT CAPACITY CALCULATOR</span><h2>做空额度计算</h2><p>按子网编号读取链上池子储备与借贷参数，计算当前还能做多少、对应价格冲击；也可以输入计划做空额度，先看冲击和需要的抵押。</p></div><span class="tag" id="shorts-status-tag">只读估算</span></div>
+          <div class="shorts-form">
+            <label>子网编号<input id="shorts-netuid" type="number" min="1" max="65535" step="1" inputmode="numeric" placeholder="例如：64" aria-label="子网编号"></label>
+            <label>计划做空额度（TAO）<input id="shorts-amount" type="number" min="0" step="any" inputmode="decimal" placeholder="留空 = 按当前剩余额度" aria-label="计划做空额度 TAO"></label>
+            <button class="primary cta" id="shorts-query" type="button">查询额度与冲击</button>
+          </div>
+          <div id="shorts-result" class="shorts-result hidden" aria-live="polite"></div>
+        </section>
+        <section class="panel prose shorts-rules">
+          <span class="label">RULE OF THUMB</span><h3>这套数字怎么来的</h3>
+          <ul>
+            <li><b>额度上限：</b>所有未平做空的卖出所得合计 ≤ 池子 TAO × 参数比例 ÷（1 + 参数比例）。出厂比例 1%，即最多约池子 TAO 的 1/101；已被别人占用的部分会从上限里扣掉。</li>
+            <li><b>价格冲击：</b>做空是链上新铸造 alpha 并立刻卖进池子，价格约按 <code>(1 − P/T)²</code> 下降；P 是卖出所得，T 是池子 TAO。用满 1% 额度时约下跌 2%。</li>
+            <li><b>抵押要求：</b>卖出所得 + 自有 TAO 抵押 ≥ 4 × max(卖出所得, 借出 alpha 按开仓前价格估值)，抵押在开仓时固定、不能追加。</li>
+            <li><b>口径来源：</b>Subtensor PR #3379「Lending」的 SPEC-v2.3 草案（计划 runtime 500）。网上的 25% LTV、1 年期、100% 年息属于已被取代的旧设计，本页不采用。</li>
+            <li><b>边界：</b>只读估算，不含 swap 手续费和同区块其他交易；开关与参数以链上实际读取为准，未上线时会明确提示。</li>
+          </ul>
+        </section>
+      </div>
+
       <div id="view-history" class="hidden">
         <section class="panel history-top">
           <div><span class="label">SCAN HISTORY</span><h2>查询记录</h2><p>每次关联查询结束都会自动保存一份完整结果，中途停止的也保存当前已查到的部分。忘记导出时在这里回看结果、重新导出地址，或把关联地址和发起地址去重补进地址库。最多保留最近 500 条。</p></div>
@@ -399,6 +422,6 @@
       </div>
     </div>
   </div>
-  <script src="/static/app.js?v=1.0.41"></script>
+  <script src="/static/app.js?v=1.0.42"></script>
 </body>
 </html>
