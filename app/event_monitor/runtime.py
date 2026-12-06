@@ -300,6 +300,7 @@ class EventMonitorRuntime:
                 )
             elif worker_name == "github":
                 context.github_token_update = worker.update_token
+                context.request_repo_discovery = worker.discover_repository_candidates
         return context, workers
 
     def _cleanup_locked(self) -> None:

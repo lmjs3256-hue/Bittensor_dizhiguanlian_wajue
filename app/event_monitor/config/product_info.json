@@ -1,11 +1,21 @@
 {
   "product": {
     "name": "Wallet Link · 事件监控",
-    "version": "1.0.45",
-    "released_at": "2026-12-06",
+    "version": "1.0.46",
+    "released_at": "2026-12-07",
     "status": "合并稳定版"
   },
   "releases": [
+    {
+      "version": "1.0.46",
+      "date": "2026-12-07",
+      "title": "仓库迁移候选自动发现",
+      "changes": [
+        "链上登记仓库失效时，按 owner 枚举 GitHub 公开仓库找候选，推「待人工确认」事件。",
+        "档案页确认接管后升格为人工权威仓库并停用失效旧映射；未确认不自动接管。",
+        "修复 SN95 历史遗留：停用失效的 actual-subnet-95，toks 升为权威仓库。"
+      ]
+    },
     {
       "version": "1.0.45",
       "date": "2026-12-06",

@@ -1,5 +1,14 @@
 # 变更记录
 
+## 1.0.46 · 仓库迁移候选自动发现 · 2026-12-07
+
+- 解决「项目方换仓库但链上身份没更新导致长期漏监控」：档案校对发现链上登记仓库失效（404/超时）时，按该仓库 owner 枚举 GitHub 公开仓库，筛出近 180 天有推送、非 fork、非归档且未在台账中的仓库，生成**候选**并推「仓库迁移候选（待人工确认）」事件（带 SN 编号）。候选不自动接管，必须在档案页点「确认接管」才生效。
+- GitHub 匿名 API 每小时 60 次，候选发现独立节流（默认每天一次，游标存 `collector_state`），失败隔离，不影响子网与全网轮询状态；档案页提供「立即检查」按钮手动触发。
+- 新增 `repository_candidates` 表与候选列表 / 确认 / 忽略三个接口；确认后把候选升格为 `manual_review` 权威仓库（沿用已有游标、不清空事件历史）并停用失效链上映射。`reconcile_chain_repositories` 继续只停 `chain_identity`，人工仓库不会被校对误停。
+- 一并修复 SN95 历史遗留：停用失效的 `actual-computer/actual-subnet-95`（GitHub 实测 404），把已在监控的 `actual-computer/toks`（实测 2026-12-05 仍有推送）升格为权威仓库，清掉挂了近一个月的 404 告警。修复用 `collector_state` 标记，只跑一次、不碰用户已有游标与事件。
+- 模拟信号新增「仓库迁移候选」，`_signal_summary` 的 `{repo}` 占位符缺省写「待核实」。
+- 回归测试 `tests/test_repository_discovery.py` +6 条（候选筛选、未监控仓库不自动接管、确认升格、manual_review 不被停用、SN95 修复幂等、占位符）；全量 `pytest` **964 passed**。
+
 ## 1.0.45 · 主网 GitHub 版本监控与参数折叠 · 2026-12-06
 
 - 事件监控新增 **Bittensor 主网 GitHub 动态监控**：固定监控主链 `RaoFoundation/subtensor` 与官方核心库 `btcli` / `bittensor`，全部为**全网级事件**（无单一子网编号，摘要以「全网」开头）。经用户确认采用「GitHub 正式 Release 即推送」口径：非 prerelease 的 Release 推「主网上线新版本」，prerelease/proposed 推「候选版本（尚未正式上线）」，候选转正式时以新 event_id 再推一条正式上线、两条共存。

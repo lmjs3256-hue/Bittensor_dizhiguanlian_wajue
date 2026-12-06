@@ -1526,11 +1526,106 @@ async function renderProfilesView() {
   fileInput.hidden = true;
   toolbar.append(search, trading, selectionActions, archiveToggle, sync, exportJson, exportCsv, importButton, fileInput);
   const syncStatus = infoElement("div", "profile-sync-status", "正在读取自动校对状态…");
+  const candidatePanel = infoElement("section", "repo-candidate-panel");
+  const candidateTitle = infoElement("h3", "github-subheading", "仓库迁移候选（待人工确认）");
+  const discoverButton = infoElement("button", "button ghost", "立即检查");
+  discoverButton.type = "button";
+  candidateTitle.append(discoverButton);
+  const candidateList = infoElement("div", "repo-candidate-list");
+  candidatePanel.append(candidateTitle, candidateList);
   const table = infoElement("div", "profile-table");
   table.append(infoElement("p", "info-intro", "正在读取子网档案…"));
-  el.infoView.append(intro, toolbar, syncStatus, table);
+  el.infoView.append(intro, toolbar, syncStatus, candidatePanel, table);
   let archivedProfiles = [];
   let latestSyncState = null;
+  let candidateReviewer = "";
+
+  const renderCandidates = async () => {
+    candidateList.replaceChildren(infoElement("p", "info-intro", "正在读取仓库迁移候选…"));
+    let data;
+    try {
+      data = await request("/event-api/repository-candidates?status=pending");
+    } catch (error) {
+      candidateList.replaceChildren(infoElement("p", "info-intro", `候选读取失败：${error.message}`));
+      return;
+    }
+    const rows = data.candidates || [];
+    if (!rows.length) {
+      candidateList.replaceChildren(infoElement("p", "info-intro", "暂无待确认的仓库迁移候选。"));
+      return;
+    }
+    candidateList.replaceChildren(...rows.map((candidate) => {
+      const card = infoElement("div", "repo-candidate-card");
+      const repo = `${candidate.owner}/${candidate.name}`;
+      card.append(infoElement("div", "repo-candidate-head", `SN${candidate.netuid} · ${repo}`));
+      if (candidate.description) {
+        card.append(infoElement("p", "repo-candidate-desc", candidate.description));
+      }
+      card.append(infoElement("p", "repo-candidate-meta",
+        `发现时间 ${formatFullTime(candidate.discovered_at)} · 最近推送 ${formatFullTime(candidate.pushed_at)}`));
+      const actions = infoElement("div", "repo-candidate-actions");
+      const confirm = infoElement("button", "button primary", "确认接管");
+      confirm.type = "button";
+      const dismiss = infoElement("button", "button ghost", "忽略");
+      dismiss.type = "button";
+      const link = infoElement("a", "button ghost", "在 GitHub 查看");
+      link.href = candidate.html_url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      const submit = async (status) => {
+        confirm.disabled = true;
+        dismiss.disabled = true;
+        try {
+          if (status === "confirmed") {
+            await request("/event-api/repository-candidates/confirm", {
+              method: "POST",
+              body: JSON.stringify({
+                candidate_id: candidate.candidate_id,
+                reviewed_by: candidateReviewer || "界面人工确认",
+              }),
+            });
+            showToast("已接管仓库并停止轮询失效仓库");
+          } else {
+            await request("/event-api/repository-candidates/dismiss", {
+              method: "POST",
+              body: JSON.stringify({
+                candidate_id: candidate.candidate_id,
+                reviewed_by: candidateReviewer || "界面人工忽略",
+              }),
+            });
+            showToast("已忽略该候选");
+          }
+          await renderCandidates();
+        } catch (error) {
+          showToast(error.message);
+          confirm.disabled = false;
+          dismiss.disabled = false;
+        }
+      };
+      confirm.addEventListener("click", () => submit("confirmed"));
+      dismiss.addEventListener("click", () => submit("dismissed"));
+      actions.append(confirm, dismiss, link);
+      card.append(actions);
+      return card;
+    }));
+  };
+  discoverButton.addEventListener("click", async () => {
+    discoverButton.disabled = true;
+    discoverButton.textContent = "检查中…";
+    try {
+      const result = await request("/event-api/repository-candidates/discover", {
+        method: "POST", body: "{}",
+      });
+      const summary = result.summary || {};
+      showToast(`检查完成：发现 ${summary.candidates || 0} 个候选`);
+      await renderCandidates();
+    } catch (error) {
+      showToast(error.message);
+    } finally {
+      discoverButton.disabled = false;
+      discoverButton.textContent = "立即检查";
+    }
+  });
 
   const applyFilter = () => {
     const needle = search.value.trim().toLowerCase();
@@ -1579,8 +1674,10 @@ async function renderProfilesView() {
     ]);
     state.profiles = data.profiles;
     archivedProfiles = data.archived_profiles || [];
+    candidateReviewer = String(statusData.runtime?.reviewed_by || statusData.operator || "").trim();
     renderSyncState(statusData);
     applyFilter();
+    renderCandidates().catch((error) => showToast(error.message));
   };
   const setMonitoring = async (netuids, monitored) => {
     const result = await request("/event-api/subnet-profiles/selection", {

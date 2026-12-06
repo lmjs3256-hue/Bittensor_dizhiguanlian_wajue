@@ -30,6 +30,13 @@ PROTOCOL_REPOSITORIES: tuple[tuple[str, str], ...] = (
     ("RaoFoundation", "bittensor"),
 )
 PROTOCOL_STATE_COLLECTOR = "github:protocol-releases"
+
+# 仓库迁移候选发现（1.0.46）：链上登记仓库失效时按 owner 枚举公开仓库找候选。
+# 只写候选并推「待人工确认」事件，不自动接管监控。匿名 API 60 次/小时，
+# 默认每天一次，独立游标避免影响子网与全网轮询。
+REPO_DISCOVERY_STATE = "github:repository-discovery"
+REPO_DISCOVERY_INTERVAL = 24 * 60 * 60
+REPO_CANDIDATE_MAX_AGE_SECONDS = 180 * 24 * 60 * 60
 PROTOCOL_EVENTS = {
     "release": ("Bittensor 主网上线新版本", "GitHub.ProtocolRelease"),
     "candidate": ("Bittensor 主网候选版本", "GitHub.ProtocolReleaseCandidate"),
@@ -587,6 +594,163 @@ class GitHubCollector:
             "failures": failures,
         }
 
+    def discover_repository_candidates(self, *, force: bool = False) -> dict[str, Any]:
+        """链上登记的仓库失效时，按 owner 枚举公开仓库寻找迁移候选。
+
+        候选必须人工确认才接管监控（见 Store.confirm_repository_candidate），
+        自动发现本身只写候选表并推一条待确认事件，不改动现有仓库台账。
+        GitHub 匿名 API 每小时 60 次，故独立节流、默认每天一次。
+        """
+        summary: dict[str, Any] = {
+            "owners": 0, "candidates": 0, "events": 0,
+            "skipped": "throttled", "errors": [],
+        }
+        now = time.monotonic()
+        if not force and now - getattr(self, "_last_repo_discovery", 0.0) < REPO_DISCOVERY_INTERVAL:
+            return summary
+        state = self.store.get_cursor(REPO_DISCOVERY_STATE) or {}
+        last_cfg = str(state.get("last_run_at") or "")
+        if not force and last_cfg:
+            try:
+                parsed = datetime.fromisoformat(last_cfg.replace("Z", "+00:00"))
+                if (datetime.now(timezone.utc) - parsed).total_seconds() < REPO_DISCOVERY_INTERVAL:
+                    return summary
+            except (TypeError, ValueError):
+                pass
+        self._last_repo_discovery = now
+        self.store.set_collector_state(REPO_DISCOVERY_STATE, {"last_run_at": now_iso()})
+        summary["skipped"] = ""
+
+        try:
+            failed = self.store.list_failed_chain_repositories(self.network)
+        except Exception as exc:  # noqa: BLE001 - 候选发现失败不影响主轮询
+            LOG.warning("List failed chain repositories failed: %s", exc)
+            summary["errors"].append(str(exc)[:200])
+            summary["skipped"] = "store_error"
+            return summary
+
+        owners: dict[str, list[dict[str, Any]]] = {}
+        for repo in failed:
+            owners.setdefault(repo["owner"], []).append(repo)
+        summary["owners"] = len(owners)
+        for owner, sources in owners.items():
+            try:
+                items = self._owner_repositories(owner)
+            except GitHubRateLimitError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 一个 owner 失败不影响其他
+                LOG.warning("Owner repository discovery failed for %s: %s", owner, exc)
+                summary["errors"].append(f"{owner}: {str(exc)[:160]}")
+                continue
+            for item in items:
+                candidate = self._candidate_from_item(item, sources)
+                if candidate is None:
+                    continue
+                try:
+                    stored = self.store.upsert_repository_candidate(candidate)
+                except Exception as exc:  # noqa: BLE001
+                    summary["errors"].append(f"{owner}/{item.get('name')}: {str(exc)[:120]}")
+                    continue
+                if stored["status"] != "pending" or not stored.get("_created"):
+                    continue
+                summary["candidates"] += 1
+                event = self._candidate_event(stored)
+                if event is not None:
+                    _, created = self.store.create_event(event)
+                    if created:
+                        summary["events"] += 1
+                        self.publish(self.store.get_event(event["event_id"]), "discovered")
+        return summary
+
+    def _owner_repositories(self, owner: str) -> list[dict[str, Any]]:
+        """枚举 owner 名下公开仓库；组织走 /orgs，个人走 /users。"""
+        quoted = urllib.parse.quote(owner, safe="")
+        paths = [f"/orgs/{quoted}/repos?sort=pushed&per_page=100&type=public",
+                 f"/users/{quoted}/repos?sort=pushed&per_page=100&type=public"]
+        last_error: Exception | None = None
+        for path in paths:
+            try:
+                data = self.client.get(path)
+                if isinstance(data, list):
+                    return [row for row in data if isinstance(row, dict)]
+            except GitHubRateLimitError:
+                raise
+            except GitHubError as exc:
+                last_error = exc
+                if "404" not in str(exc):
+                    raise
+        if last_error:
+            raise last_error
+        return []
+
+    def _candidate_from_item(self, item: dict[str, Any],
+                             sources: list[dict[str, Any]]) -> dict[str, Any] | None:
+        name = str(item.get("name") or "").strip()
+        owner_raw = item.get("owner") or {}
+        owner = str(owner_raw.get("login") or "") if isinstance(owner_raw, dict) else str(owner_raw).strip()
+        if not name or not owner or not REPO_PART.fullmatch(name):
+            return None
+        if item.get("fork") or item.get("archived") or item.get("disabled"):
+            return None
+        pushed_at = str(item.get("pushed_at") or "")
+        if pushed_at:
+            try:
+                pushed = datetime.fromisoformat(pushed_at.replace("Z", "+00:00"))
+                age = (datetime.now(timezone.utc) - pushed).total_seconds()
+                if age > REPO_CANDIDATE_MAX_AGE_SECONDS or age < -86400:
+                    return None
+            except (TypeError, ValueError):
+                return None
+        else:
+            return None
+        # 已在台账里的仓库不再重复推荐（含已停用、含 manual_review）
+        if self.store.repository_exists(self.network, owner, name):
+            return None
+        source = sources[0]
+        return {
+            "network": self.network,
+            "netuid": source["netuid"],
+            "source_repository_id": source["repository_id"],
+            "owner": owner, "name": name,
+            "html_url": str(item.get("html_url") or f"https://github.com/{owner}/{name}"),
+            "pushed_at": pushed_at,
+            "description": str(item.get("description") or "")[:300],
+            "reason": "source_unavailable",
+        }
+
+    def _candidate_event(self, candidate: dict[str, Any]) -> dict[str, Any] | None:
+        netuid = int(candidate["netuid"])
+        profile = self.store.get_subnet_profile(self.network, netuid) or {}
+        subnet_name = str(profile.get("name") or f"SN{netuid}")
+        repo = f"{candidate['owner']}/{candidate['name']}"
+        event_id = hashlib.sha256(
+            f"github:repo-candidate:{self.network}:{netuid}:{repo}".encode()
+        ).hexdigest()
+        return {
+            "event_id": event_id,
+            "network": self.network,
+            "netuid": netuid,
+            "event_type": "仓库迁移候选",
+            "event_name": "GitHub.RepositoryCandidate",
+            "source": "github",
+            "source_url": candidate["html_url"],
+            "event_at": candidate["discovered_at"],
+            "summary": f"SN{netuid} {subnet_name} 登记仓库失效，发现疑似迁移仓库 {repo}（待人工确认）",
+            "details": {
+                "kind": "repository_candidate",
+                "candidate_id": candidate["candidate_id"],
+                "repository": repo,
+                "pushed_at": candidate["pushed_at"],
+                "description": candidate["description"],
+                "reason": candidate["reason"],
+                "status": "pending",
+            },
+            "raw_data": {"candidate": candidate},
+            "chain_status": None,
+            "enrichment_status": "complete",
+            "confidence": "medium",
+        }
+
     def poll_once(self) -> dict[str, Any]:
         repos = self.store.list_polling_repositories(self.network)
         queued_total = len(repos)
@@ -671,6 +835,14 @@ class GitHubCollector:
             protocol_summary = {"error": str(exc)[:300]}
         created += int(protocol_summary.get("events_created") or 0)
 
+        # 仓库迁移候选发现：独立节流、失败隔离，不改变上面按子网轮询算出的 state。
+        try:
+            discovery_summary = self.discover_repository_candidates()
+            created += int(discovery_summary.get("events") or 0)
+        except GitHubRateLimitError as exc:
+            LOG.warning("Repository discovery rate limited: %s", exc)
+        except Exception as exc:  # noqa: BLE001
+            LOG.exception("Repository discovery failed")
         if successes == attempted:
             self.store.resolve_alerts("github")
         if rate_limited:
@@ -712,6 +884,19 @@ class GitHubCollector:
             self.store.resolve_alerts("github")
         except Exception:
             LOG.exception("GitHub collector startup cleanup failed (will retry)")
+        # SN95 历史遗留一次性修复：失效的 chain_identity 映射停用、toks 升格为权威。
+        # 用 collector_state 标记，只跑一次，不碰用户已有游标与事件历史。
+        try:
+            repaired = self.store.repair_stale_repository_mapping(
+                self.network, 95,
+                "actual-computer", "actual-subnet-95",
+                "actual-computer", "toks",
+                "github:repair-sn95-repository:v1",
+            )
+            if repaired.get("repaired"):
+                LOG.info("SN95 repository mapping repaired: %s", repaired)
+        except Exception:
+            LOG.exception("SN95 repository repair failed (will retry next start)")
         while not stop.is_set():
             try:
                 self.poll_once()

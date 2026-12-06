@@ -180,6 +180,7 @@ class AppContext:
         self.request_profile_sync: Any = None
         self.request_subnet_lifecycle_sync: Any = None
         self.github_token_update: Any = None
+        self.request_repo_discovery: Any = None
 
 
 class MonitorHTTPServer(ThreadingHTTPServer):
@@ -460,6 +461,18 @@ class MonitorHandler(SimpleHTTPRequestHandler):
             if path == "/api/repositories":
                 self._json({"repositories": self.server.context.store.list_repositories()})
                 return
+            if path == "/api/repository-candidates":
+                network = _first(query, "network") or "finney"
+                status = _first(query, "status") or "pending"
+                if status not in {"pending", "confirmed", "dismissed", "all"}:
+                    raise ValueError("status 无效")
+                netuid_raw = _first(query, "netuid")
+                netuid = int(netuid_raw) if netuid_raw and netuid_raw.isdigit() else None
+                candidates = self.server.context.store.list_repository_candidates(
+                    network, None if status == "all" else status, netuid,
+                )
+                self._json({"candidates": candidates})
+                return
             if path == "/api/runtime-metadata":
                 network = _first(query, "network") or "finney"
                 self._json({"network": network, "versions": self.server.context.store.list_runtime_metadata(network)})
@@ -507,6 +520,20 @@ class MonitorHandler(SimpleHTTPRequestHandler):
             body = self._body()
             if path == "/api/repositories":
                 self._add_repository(body)
+                return
+            if path == "/api/repository-candidates/confirm":
+                self._confirm_repository_candidate(body)
+                return
+            if path == "/api/repository-candidates/dismiss":
+                self._dismiss_repository_candidate(body)
+                return
+            if path == "/api/repository-candidates/discover":
+                discover = getattr(self.server.context, "request_repo_discovery", None)
+                if not callable(discover):
+                    self._error(503, "仓库候选发现未启用")
+                    return
+                summary = discover(force=True)
+                self._json({"status": "ok", "summary": summary})
                 return
             if path == "/api/addresses/settings":
                 network = str(body.get("network") or "finney")
@@ -1202,6 +1229,33 @@ class MonitorHandler(SimpleHTTPRequestHandler):
             "reviewed_by": reviewed_by,
         })
         self._json({"repository": repo}, 201)
+
+    def _confirm_repository_candidate(self, body: dict[str, Any]) -> None:
+        try:
+            candidate_id = int(body.get("candidate_id"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("candidate_id 必须是整数") from exc
+        reviewed_by = str(body.get("reviewed_by", "")).strip()
+        if not reviewed_by:
+            raise ValueError("确认接管必须填写审核人")
+        result = self.server.context.store.confirm_repository_candidate(candidate_id, reviewed_by)
+        self._json({"status": "ok", **result})
+
+    def _dismiss_repository_candidate(self, body: dict[str, Any]) -> None:
+        try:
+            candidate_id = int(body.get("candidate_id"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("candidate_id 必须是整数") from exc
+        reviewed_by = str(body.get("reviewed_by", "")).strip()
+        if not reviewed_by:
+            raise ValueError("忽略候选必须填写审核人")
+        candidate = self.server.context.store.resolve_repository_candidate(
+            candidate_id, "dismissed", reviewed_by,
+        )
+        if candidate is None:
+            self._error(404, "候选不存在")
+            return
+        self._json({"status": "ok", "candidate": candidate})
 
     def _demo_event(self, body: dict[str, Any]) -> None:
         event_id = str(body.get("event_id") or hashlib.sha256(

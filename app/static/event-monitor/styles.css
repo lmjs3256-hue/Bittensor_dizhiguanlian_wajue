@@ -257,6 +257,15 @@ h1 { margin: 0; max-width: 980px; font-size: clamp(32px, 3.6vw, 48px); line-heig
 .profile-sync-status.running { color: var(--amber); border-color: rgba(161,79,0,.20); }
 .profile-sync-status.ok { color: var(--event-green); border-color: rgba(47,158,113,.25); }
 .profile-sync-status.error { color: var(--event-red); border-color: rgba(200,68,79,.3); }
+.repo-candidate-panel { margin-bottom: 16px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.repo-candidate-panel h3.github-subheading { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 10px; }
+.repo-candidate-list { display: grid; gap: 10px; }
+.repo-candidate-card { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: rgba(245,246,248,.2); }
+.repo-candidate-head { font-size: 12px; font-weight: 600; color: var(--text); margin-bottom: 5px; }
+.repo-candidate-desc { font-size: 11px; color: var(--muted); line-height: 1.5; margin: 0 0 5px; }
+.repo-candidate-meta { font-size: 10px; color: var(--muted); margin: 0 0 8px; }
+.repo-candidate-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.repo-candidate-actions .button { font-size: 11px; padding: 5px 10px; text-decoration: none; }
 .archive-mark { width: 24px; height: 24px; display: grid; place-items: center; border-radius: 6px; color: var(--muted); border: 1px solid var(--line); font: 9px var(--mono); }
 .archived-profile-row { opacity: .76; background: rgba(28,37,50,.018); }
 .profile-toolbar input, .profile-toolbar select { height: 38px; border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 8px; padding: 0 11px; min-width: 0; }

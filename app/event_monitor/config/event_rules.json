@@ -482,6 +482,16 @@
       "supports_completion": false,
       "simulation_kind": "address",
       "netuid_required": true
+    },
+    {
+      "id": "repo_candidate",
+      "label": "仓库迁移候选",
+      "event_type": "仓库迁移候选",
+      "event_name": "GitHub.RepositoryCandidate",
+      "description": "仓库迁移：链上登记仓库失效，按 owner 枚举发现疑似迁移仓库，等待人工确认接管",
+      "summary": "SN{netuid} 登记仓库失效，发现疑似迁移仓库 {repo}（待人工确认；模拟）",
+      "completed_summary": "",
+      "supports_completion": false
     }
   ]
 }

@@ -196,6 +196,23 @@ class Store:
                     active INTEGER NOT NULL DEFAULT 1,
                     UNIQUE(network, owner, name)
                 );
+                CREATE TABLE IF NOT EXISTS repository_candidates (
+                    candidate_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    network TEXT NOT NULL,
+                    netuid INTEGER NOT NULL,
+                    source_repository_id INTEGER,
+                    owner TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    html_url TEXT NOT NULL,
+                    pushed_at TEXT,
+                    description TEXT,
+                    reason TEXT NOT NULL DEFAULT 'source_unavailable',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    discovered_at TEXT NOT NULL,
+                    resolved_at TEXT,
+                    reviewed_by TEXT,
+                    UNIQUE(network, netuid, owner, name)
+                );
                 CREATE TABLE IF NOT EXISTS system_alerts (
                     alert_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     component TEXT NOT NULL,
@@ -1766,3 +1783,227 @@ class Store:
             updates["default_branch"] = branch
         with self.connect() as db:
             db.execute("UPDATE repositories SET " + ",".join(f"{k}=?" for k in updates) + " WHERE repository_id=?", [*updates.values(), repo_id])
+
+    # ---- 仓库迁移候选（1.0.46）-------------------------------------------
+    # 链上身份登记的 github_repo 是项目方自填字段，可能失效或过期。候选表用于
+    # 记录「按 owner 枚举发现、待人工确认」的新仓库，绝不当成已确认监控自动接管。
+
+    def list_repository_candidates(self, network: str, status: str | None = None,
+                                   netuid: int | None = None) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            clauses = ["network=?"]
+            params: list[Any] = [network]
+            if status:
+                clauses.append("status=?")
+                params.append(status)
+            if netuid is not None:
+                clauses.append("netuid=?")
+                params.append(netuid)
+            where = " AND ".join(clauses)
+            rows = db.execute(
+                f"""SELECT * FROM repository_candidates WHERE {where}
+                    ORDER BY discovered_at DESC,candidate_id DESC""",
+                params,
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def upsert_repository_candidate(self, values: dict[str, Any]) -> dict[str, Any]:
+        """记录或刷新一条候选；已确认/已忽略的候选不再被自动发现覆盖。"""
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT * FROM repository_candidates
+                   WHERE network=? AND netuid=? AND owner=? AND name=?""",
+                (values["network"], values["netuid"], values["owner"], values["name"]),
+            ).fetchone()
+            if row:
+                if row["status"] == "pending":
+                    db.execute(
+                        """UPDATE repository_candidates
+                           SET source_repository_id=?,html_url=?,pushed_at=?,description=?,
+                               reason=?
+                           WHERE candidate_id=?""",
+                        (values.get("source_repository_id"), values["html_url"],
+                         values.get("pushed_at"), values.get("description"),
+                         values.get("reason", "source_unavailable"),
+                         row["candidate_id"]),
+                    )
+                result = dict(db.execute(
+                    "SELECT * FROM repository_candidates WHERE candidate_id=?",
+                    (row["candidate_id"],),
+                ).fetchone())
+                result["_created"] = False
+                return result
+            cur = db.execute(
+                """INSERT INTO repository_candidates
+                   (network,netuid,source_repository_id,owner,name,html_url,pushed_at,
+                    description,reason,status,discovered_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,'pending',?)""",
+                (values["network"], values["netuid"], values.get("source_repository_id"),
+                 values["owner"], values["name"], values["html_url"],
+                 values.get("pushed_at"), values.get("description"),
+                 values.get("reason", "source_unavailable"), now_iso()),
+            )
+            result = dict(db.execute(
+                "SELECT * FROM repository_candidates WHERE candidate_id=?",
+                (cur.lastrowid,),
+            ).fetchone())
+            result["_created"] = True
+            return result
+
+    def resolve_repository_candidate(self, candidate_id: int, status: str,
+                                     reviewed_by: str) -> dict[str, Any] | None:
+        if status not in {"confirmed", "dismissed"}:
+            raise ValueError("候选状态只能是 confirmed 或 dismissed")
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM repository_candidates WHERE candidate_id=?",
+                (candidate_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            db.execute(
+                """UPDATE repository_candidates
+                   SET status=?,resolved_at=?,reviewed_by=? WHERE candidate_id=?""",
+                (status, now_iso(), reviewed_by, candidate_id),
+            )
+            return dict(db.execute(
+                "SELECT * FROM repository_candidates WHERE candidate_id=?",
+                (candidate_id,),
+            ).fetchone())
+
+    def confirm_repository_candidate(self, candidate_id: int,
+                                     reviewed_by: str) -> dict[str, Any]:
+        """确认候选：写成 manual_review 权威仓库并停用同一 netuid 的失效链上仓库。"""
+        with self.connect() as db:
+            candidate = db.execute(
+                "SELECT * FROM repository_candidates WHERE candidate_id=?",
+                (candidate_id,),
+            ).fetchone()
+            if candidate is None:
+                raise ValueError("候选不存在")
+            if candidate["status"] != "pending":
+                raise ValueError("该候选已处理")
+            source_id = candidate["source_repository_id"]
+            source = None
+            if source_id is not None:
+                source = db.execute(
+                    "SELECT * FROM repositories WHERE repository_id=?",
+                    (source_id,),
+                ).fetchone()
+            reviewed = db.execute(
+                """SELECT * FROM repositories
+                   WHERE network=? AND netuid=? AND owner=? AND name=?""",
+                (candidate["network"], candidate["netuid"],
+                 candidate["owner"], candidate["name"]),
+            ).fetchone()
+            if reviewed:
+                repository_id = int(reviewed["repository_id"])
+                db.execute(
+                    """UPDATE repositories
+                       SET relation_source='manual_review',reviewed_by=?,active=1
+                       WHERE repository_id=?""",
+                    (reviewed_by, repository_id),
+                )
+            else:
+                cur = db.execute(
+                    """INSERT INTO repositories
+                       (network,netuid,owner,name,html_url,relation_source,reviewed_by,added_at)
+                       VALUES(?,?,?,?,?,'manual_review',?,?)""",
+                    (candidate["network"], candidate["netuid"], candidate["owner"],
+                     candidate["name"], candidate["html_url"], reviewed_by, now_iso()),
+                )
+                repository_id = int(cur.lastrowid)
+            if source is not None:
+                db.execute(
+                    """UPDATE repositories SET active=0
+                       WHERE repository_id=? AND relation_source='chain_identity'""",
+                    (source["repository_id"],),
+                )
+            db.execute(
+                """UPDATE repository_candidates
+                   SET status='confirmed',resolved_at=?,reviewed_by=? WHERE candidate_id=?""",
+                (now_iso(), reviewed_by, candidate_id),
+            )
+            return {
+                "candidate_id": candidate_id,
+                "repository": dict(db.execute(
+                    "SELECT * FROM repositories WHERE repository_id=?",
+                    (repository_id,),
+                ).fetchone()),
+                "source_deactivated": bool(source is not None),
+            }
+
+    def list_failed_chain_repositories(self, network: str) -> list[dict[str, Any]]:
+        """列出链上登记但探测失败的仓库，供候选发现用。"""
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT * FROM repositories
+                   WHERE network=? AND relation_source='chain_identity' AND active=1
+                     AND last_error IS NOT NULL AND TRIM(last_error)!=''
+                   ORDER BY netuid,repository_id""",
+                (network,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def repository_exists(self, network: str, owner: str, name: str) -> bool:
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT 1 FROM repositories
+                   WHERE network=? AND LOWER(owner)=LOWER(?) AND LOWER(name)=LOWER(?) LIMIT 1""",
+                (network, owner, name),
+            ).fetchone()
+            return row is not None
+
+    def repair_stale_repository_mapping(self, network: str, netuid: int,
+                                        stale_owner: str, stale_name: str,
+                                        good_owner: str, good_name: str,
+                                        marker: str) -> dict[str, Any]:
+        """一次性修复历史遗留：失效的 chain_identity 映射 + 已人工加入的新仓库。
+
+        把新仓库正式升格为 manual_review 权威映射（沿用已有游标，不清空），
+        停用失效旧映射、清掉其未解决告警，并用 collector_state 标记避免重复。
+        """
+        result: dict[str, Any] = {"repaired": False, "deactivated": 0, "alerts_resolved": 0}
+        if self.get_cursor(marker):
+            return result
+        with self.connect() as db:
+            stale = db.execute(
+                """SELECT * FROM repositories
+                   WHERE network=? AND netuid=? AND LOWER(owner)=LOWER(?)
+                     AND LOWER(name)=LOWER(?) AND relation_source='chain_identity'""",
+                (network, netuid, stale_owner, stale_name),
+            ).fetchone()
+            good = db.execute(
+                """SELECT * FROM repositories
+                   WHERE network=? AND netuid=? AND LOWER(owner)=LOWER(?)
+                     AND LOWER(name)=LOWER(?)""",
+                (network, netuid, good_owner, good_name),
+            ).fetchone()
+            if stale is None or good is None:
+                return result
+            db.execute(
+                """UPDATE repositories SET relation_source='manual_review',
+                       reviewed_by=COALESCE(NULLIF(reviewed_by,''),'repair:sn95'),active=1
+                   WHERE repository_id=?""",
+                (good["repository_id"],),
+            )
+            cur = db.execute(
+                """UPDATE repositories SET active=0
+                   WHERE repository_id=? AND relation_source='chain_identity'""",
+                (stale["repository_id"],),
+            )
+            result["deactivated"] = cur.rowcount
+            alerts = db.execute(
+                """UPDATE system_alerts SET resolved_at=?
+                   WHERE component=? AND resolved_at IS NULL""",
+                (now_iso(), f"github:{stale_owner}/{stale_name}"),
+            )
+            result["alerts_resolved"] = alerts.rowcount
+            result["repaired"] = True
+        self.set_collector_state(marker, {
+            "at": now_iso(), "netuid": netuid,
+            "stale": f"{stale_owner}/{stale_name}",
+            "active": f"{good_owner}/{good_name}",
+        })
+        return result
+
