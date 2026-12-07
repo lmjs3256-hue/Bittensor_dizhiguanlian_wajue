@@ -23,6 +23,13 @@ const state = {
   strengthFilter: "all",
   // 强度排序：null 不排序（后端原始顺序）→ "desc" 高到低 → "asc" 低到高
   strengthSort: null,
+  // 余额排序：null 不排序 → "desc" 高到低 → "asc" 低到高；未获取的地址永远排最后。
+  // 余额排序与强度排序互斥：设其中一个会清掉另一个。
+  balanceSort: null,
+  // 余额过滤：只显示余额 >= 阈值的地址；未获取的地址保留（不误删）。
+  balanceFilterMin: "",
+  // 当前可见页按需查到的含质押总余额 {address: tao|null}；不清空，翻页复用。
+  balanceTotalCache: {},
   // 关联层级上限：默认 3 级，最高 10 级。层级只决定 BFS 向下走多少跳，
   // 单边门槛、累计门槛、交易所/公共地址截止等规则在每一级都一样。
   maxDepth: 10,
@@ -1637,9 +1644,35 @@ function strengthBadge(row) {
   return `<span class="strength-badge ${cls}" title="${esc(reason)}">${esc(label)}</span>`;
 }
 
+// 余额取值：优先用「含质押总余额」（前台可见页按需查到的），退回链上自由余额。
+// 未获取的返回 null —— 排序排最后、过滤时保留，避免误删。
+function balanceValueOf(row) {
+  const total = state.balanceTotalCache[row.address];
+  if (total !== undefined && total !== null && String(total).trim() !== "") {
+    const value = Number(total);
+    if (Number.isFinite(value)) return value;
+  }
+  const raw = row.balance_tao;
+  if (raw === null || raw === undefined || String(raw).trim() === "") return null;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : null;
+}
+
+function balanceCellHtml(row) {
+  const cached = state.balanceTotalCache[row.address];
+  const hasTotal = cached !== undefined && cached !== null && String(cached).trim() !== "";
+  const value = balanceValueOf(row);
+  const text = value === null ? "未获取" : formatTao(value);
+  const label = hasTotal ? "含质押总余额" : "链上可用余额";
+  const title = hasTotal
+    ? "Taostats 含质押总余额（自由+质押），当前页按需查询"
+    : "链上 System.Account 可用余额；当前页会按需补查含质押总余额";
+  return `<span class="balance-cell${value === null ? " balance-missing" : ""}" title="${esc(title)}">${esc(text)}${hasTotal ? '<span class="balance-staked-dot" title="含质押总额"></span>' : ""}</span><small class="balance-kind">${label}</small>`;
+}
+
 function relatedTable(rows) {
   if (!rows.length) return '<div class="placeholder">没有达到过滤条件的关联地址。</div>';
-  return `<table><thead><tr><th>关联钱包地址</th><th>当前余额 TAO</th><th>层级</th><th class="strength-head"><button class="strength-sort${state.strengthSort ? " active" : ""}" data-sort-strength type="button" aria-label="按关联强度排序" title="点击切换排序：高到低 → 低到高 → 默认顺序">关联强度<span class="sort-arrow">${state.strengthSort === "desc" ? "↓" : state.strengthSort === "asc" ? "↑" : "↕"}</span></button></th><th>流入 TAO</th><th>流出 TAO</th><th>累计转账 TAO</th><th>地址库</th><th>备注</th></tr></thead><tbody>${rows.map((row) => {
+  return `<table><thead><tr><th>关联钱包地址</th><th class="balance-head"><button class="balance-sort${state.balanceSort ? " active" : ""}" data-sort-balance type="button" aria-label="按地址余额排序" title="点击切换排序：高到低 → 低到高 → 默认顺序（未获取排最后）">当前余额 TAO<span class="sort-arrow">${state.balanceSort === "desc" ? "↓" : state.balanceSort === "asc" ? "↑" : "↕"}</span></button></th><th>层级</th><th class="strength-head"><button class="strength-sort${state.strengthSort ? " active" : ""}" data-sort-strength type="button" aria-label="按关联强度排序" title="点击切换排序：高到低 → 低到高 → 默认顺序">关联强度<span class="sort-arrow">${state.strengthSort === "desc" ? "↓" : state.strengthSort === "asc" ? "↑" : "↕"}</span></button></th><th>流入 TAO</th><th>流出 TAO</th><th>累计转账 TAO</th><th>地址库</th><th>备注</th></tr></thead><tbody>${rows.map((row) => {
     const role = row.address_role
       ? `<span class="tag role-tag" title="${esc(row.role_reason || "")}">${esc(row.address_role)}</span>`
       : "";
@@ -1656,7 +1689,7 @@ function relatedTable(rows) {
       : "";
     const removeButton = `<button class="ghost copy-address remove-relation" data-remove-relation="${esc(row.address)}" title="确认非同一人？移除后点「刷新结果」，这条线索的下游地址也会一并消失" type="button">移除关联</button>`;
     const strength = strengthBadge(row);
-    return `<tr data-related-address="${esc(row.address)}"><td class="address related-address-cell"><div class="address-main">${addressLink(row.address, shortAddr(row.address))}<button class="ghost copy-address" data-copy-address="${esc(row.address)}" title="复制完整地址" type="button">复制</button>${removeButton}${role}</div></td><td class="amount">${esc(formatTao(row.balance_tao))}</td><td><span class="depth-cell">${row.depth}${pathButton}</span></td><td>${strength}</td><td class="amount">${esc(formatTao(row.incoming_tao))}</td><td class="amount">${esc(formatTao(row.outgoing_tao))}</td><td class="amount">${esc(formatTao(row.total_tao))}</td><td><div class="library-decision-cell">${library}${exchangeActions}${publicDecisionControl(row)}${validatorDecisionControl(row)}</div></td><td><div class="note-editor"><textarea data-relation-note-input placeholder="备注此地址" maxlength="2000">${esc(row.library_note || "")}</textarea><button class="ghost note-save" data-save-relation-note type="button">保存备注</button></div></td></tr>`;
+    return `<tr data-related-address="${esc(row.address)}"><td class="address related-address-cell"><div class="address-main">${addressLink(row.address, shortAddr(row.address))}<button class="ghost copy-address" data-copy-address="${esc(row.address)}" title="复制完整地址" type="button">复制</button>${removeButton}${role}</div></td><td class="amount">${balanceCellHtml(row)}</td><td><span class="depth-cell">${row.depth}${pathButton}</span></td><td>${strength}</td><td class="amount">${esc(formatTao(row.incoming_tao))}</td><td class="amount">${esc(formatTao(row.outgoing_tao))}</td><td class="amount">${esc(formatTao(row.total_tao))}</td><td><div class="library-decision-cell">${library}${exchangeActions}${publicDecisionControl(row)}${validatorDecisionControl(row)}</div></td><td><div class="note-editor"><textarea data-relation-note-input placeholder="备注此地址" maxlength="2000">${esc(row.library_note || "")}</textarea><button class="ghost note-save" data-save-relation-note type="button">保存备注</button></div></td></tr>`;
   }).join("")}</tbody></table>`;
 }
 
@@ -1751,6 +1784,22 @@ function saveAmountFilter() {
   }
 }
 
+const BALANCE_FILTER_KEY = "wb.relatedBalanceFilter";
+function loadBalanceFilter() {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(BALANCE_FILTER_KEY) || "null");
+    if (saved && typeof saved === "object") {
+      state.balanceFilterMin = saved.min === 0 || saved.min ? String(saved.min) : "";
+    }
+  } catch (error) { /* 隐私模式忽略 */ }
+  if ($("#related-balance-min")) $("#related-balance-min").value = state.balanceFilterMin;
+}
+function saveBalanceFilter() {
+  try {
+    window.localStorage.setItem(BALANCE_FILTER_KEY, JSON.stringify({ min: state.balanceFilterMin }));
+  } catch (error) { /* 隐私模式忽略 */ }
+}
+
 function amountMinValue() {
   const value = Number(String(state.amountFilter.min ?? "").replace(/,/g, "").trim());
   return Number.isFinite(value) && value > 0 ? value : 0;
@@ -1831,8 +1880,26 @@ function relatedBaseRows() {
   });
 }
 
+// 余额过滤：低于阈值的地址隐藏；余额未获取（null）保留，避免误删。
+function balanceFilterMinValue() {
+  const value = Number(String(state.balanceFilterMin ?? "").replace(/,/g, "").trim());
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function balanceFilterActive() {
+  return balanceFilterMinValue() > 0;
+}
+
+function rowPassesBalanceFilter(row) {
+  if (!balanceFilterActive()) return true;
+  const value = balanceValueOf(row);
+  return value === null || value >= balanceFilterMinValue();
+}
+
 function relatedVisibleRows() {
-  return sortByStrength(relatedBaseRows().filter(rowPassesAmountFilter));
+  const base = relatedBaseRows().filter(rowPassesAmountFilter).filter(rowPassesBalanceFilter);
+  if (state.balanceSort) return sortByBalance(base);
+  return sortByStrength(base);
 }
 
 // 强度排序：只在表格显示层做，不改 state.lastResult 的原始顺序，
@@ -1843,6 +1910,33 @@ function sortByStrength(rows) {
   const sign = dir === "asc" ? 1 : -1;
   // 同级里保持原有顺序（稳定排序），避免同强度地址来回跳。
   return [...rows].sort((a, b) => sign * (strengthRank(a) - strengthRank(b)));
+}
+
+// 余额排序：未获取（null）永远排最后，不受升/降向影响；
+// 其余按余额数值排序，同级保持原有顺序。
+function sortByBalance(rows) {
+  const dir = state.balanceSort;
+  if (!dir) return rows;
+  const sign = dir === "asc" ? 1 : -1;
+  return [...rows].sort((a, b) => {
+    const av = balanceValueOf(a);
+    const bv = balanceValueOf(b);
+    if (av === null && bv === null) return 0;
+    if (av === null) return 1;
+    if (bv === null) return -1;
+    return sign * (av - bv);
+  });
+}
+
+// 余额排序与强度排序互斥：切一个就清另一个，避免两套顺序叠加看不懂。
+function setBalanceSort(dir) {
+  state.balanceSort = state.balanceSort === dir ? null : dir;
+  if (state.balanceSort) state.strengthSort = null;
+}
+
+function setStrengthSort(dir) {
+  state.strengthSort = state.strengthSort === dir ? null : dir;
+  if (state.strengthSort) state.balanceSort = null;
 }
 
 function renderAmountFilterHint(total, visible) {
@@ -1881,6 +1975,41 @@ function renderStrengthFilterHint(visibleCount) {
   box.classList.remove("hidden");
 }
 
+// 当前可见页按需补查「含质押总余额」：只查缓存里没有的地址，走 Taostats
+// 5 分钟缓存，未配置 key / 限流时对应地址返回 null，保留链上余额显示。
+let balanceTotalsInFlight = false;
+async function loadVisibleBalanceTotals(rows) {
+  if (!rows || !rows.length || balanceTotalsInFlight) return;
+  const pending = rows
+    .map((row) => row.address)
+    .filter((address) => address && !Object.prototype.hasOwnProperty.call(state.balanceTotalCache, address));
+  if (!pending.length) return;
+  balanceTotalsInFlight = true;
+  try {
+    const data = await api("/api/relations/balances", {
+      method: "POST",
+      body: JSON.stringify({ addresses: pending }),
+    });
+    const balances = data?.balances || {};
+    for (const address of pending) {
+      state.balanceTotalCache[address] = Object.prototype.hasOwnProperty.call(balances, address)
+        ? balances[address]
+        : null;
+    }
+    // 只更新余额单元格和排序，不整表重渲染（避免丢失备注输入与滚动位置）。
+    for (const row of rows) {
+      const cell = document.querySelector(`tr[data-related-address="${CSS.escape(row.address)}"] td.amount`);
+      if (cell) cell.innerHTML = balanceCellHtml(row);
+    }
+    if (state.balanceSort) refreshRelatedTable();
+  } catch (error) {
+    // 查询失败不破坏结果：这些地址标记为 null，下次翻页还能重试。
+    for (const address of pending) state.balanceTotalCache[address] = null;
+  } finally {
+    balanceTotalsInFlight = false;
+  }
+}
+
 function refreshRelatedTable() {
   const baseRows = relatedBaseRows();
   // 必须走 relatedVisibleRows()：它在金额筛选之后再做强度排序。
@@ -1895,7 +2024,10 @@ function refreshRelatedTable() {
   if (state.page > totalPages) state.page = totalPages;
   if (state.page < 1) state.page = 1;
   const start = (state.page - 1) * state.pageSize;
-  $("#related").innerHTML = relatedTable(visible.slice(start, start + state.pageSize));
+  const pageRows = visible.slice(start, start + state.pageSize);
+  $("#related").innerHTML = relatedTable(pageRows);
+  // 当前页按需补查含质押总余额（未缓存的地址）；不阻塞表格渲染。
+  loadVisibleBalanceTotals(pageRows);
   renderRelatedPagination(visible.length, totalPages);
   renderAmountFilterHint(baseRows.length, visible.length);
   renderStrengthFilterHint(visible.length);
@@ -2220,6 +2352,8 @@ function renderResultAlert(data) {
 
 function renderResult(data) {
   state.lastResult = data;
+  // 新扫描结果：余额缓存失效（新结果可能含新地址），重新按需查当前页。
+  state.balanceTotalCache = {};
   $("#empty").classList.add("hidden");
   $("#result").classList.remove("hidden");
   renderResultAlert(data);
@@ -5999,9 +6133,9 @@ function describeCurrentFilters() {
   return lines;
 }
 
-function confirmScope({ title, rows, detail, confirmText }) {
-  const { addresses, skippedExchange, skippedValidator, skippedPublic } =
-    selectExportableAddresses(rows);
+function confirmScope({ title, rows, detail, confirmText, minBalance = 0 }) {
+  const { addresses, skippedExchange, skippedValidator, skippedPublic, skippedLowBalance } =
+    selectExportableAddresses(rows, minBalance);
   if (!addresses.length) return { addresses: [], confirmed: false, empty: true };
 
   const lines = [
@@ -6015,10 +6149,12 @@ function confirmScope({ title, rows, detail, confirmText }) {
   if (skippedExchange) skipped.push(`交易所 ${skippedExchange}`);
   if (skippedValidator) skipped.push(`验证者 ${skippedValidator}`);
   if (skippedPublic) skipped.push(`公共地址 ${skippedPublic}`);
+  if (skippedLowBalance) skipped.push(`余额低于 ${number(minBalance)} TAO ${skippedLowBalance}`);
   if (skipped.length) {
-    const total = skippedExchange + skippedValidator + skippedPublic;
+    const total = skippedExchange + skippedValidator + skippedPublic + skippedLowBalance;
     lines.push(`已排除：${skipped.join("、")}（共 ${total} 个）`);
   }
+  if (minBalance > 0) lines.push(`· 建库最低余额：≥ ${number(minBalance)} TAO（未获取的保留）`);
   lines.push("");
   lines.push("条件不对可以先取消，回到页面上调整筛选再操作。");
 
@@ -6073,9 +6209,11 @@ async function createBookFromResult() {
   // 以前这里直接提交 related 全量，既忽略层级也忽略金额，用户按层级筛选后
   // 建库会莫名其妙把更深的地址也带进去。
   const rows = relatedVisibleRows();
+  const minBalance = Number(String($("#import-balance-min")?.value ?? "").replace(/,/g, "").trim()) || 0;
   const scope = confirmScope({
     title: `按当前条件新建地址库「${name}」`,
     rows,
+    minBalance,
     detail: $("#book-include-seed").checked ? "另有发起地址" : "",
   });
   if (scope.empty) {
@@ -6409,6 +6547,16 @@ $("#related-amount-min").addEventListener("input", (event) => {
     refreshRelatedTable();
   }, 250);
 });
+let balanceInputTimer = 0;
+$("#related-balance-min")?.addEventListener("input", (event) => {
+  state.balanceFilterMin = event.target.value;
+  saveBalanceFilter();
+  window.clearTimeout(balanceInputTimer);
+  balanceInputTimer = window.setTimeout(() => {
+    state.page = 1;
+    refreshRelatedTable();
+  }, 250);
+});
 $("#related-amount-reset").addEventListener("click", () => {
   state.amountFilter = { mode: "off", min: "" };
   saveAmountFilter();
@@ -6520,12 +6668,25 @@ document.addEventListener("click", (event) => {
   if (pathToggle) togglePathDetail(pathToggle.dataset.pathToggle);
   const sortStrength = event.target.closest("[data-sort-strength]");
   if (sortStrength) {
-    // 三态循环：默认 → 高到低 → 低到高 → 默认。不额外占用工具栏位置。
+    // 三态循环：默认 → 高到低 → 低到高 → 默认。与余额排序互斥。
     state.strengthSort = state.strengthSort === null ? "desc" : state.strengthSort === "desc" ? "asc" : null;
+    if (state.strengthSort) state.balanceSort = null;
     state.page = 1;
     refreshRelatedTable();
     const label = state.strengthSort === "desc" ? "已按关联强度从高到低排序"
       : state.strengthSort === "asc" ? "已按关联强度从低到高排序"
+      : "已恢复默认顺序";
+    toast(label, false);
+  }
+  const sortBalance = event.target.closest("[data-sort-balance]");
+  if (sortBalance) {
+    // 三态循环：默认 → 高到低 → 低到高 → 默认；未获取的地址始终排最后。
+    state.balanceSort = state.balanceSort === null ? "desc" : state.balanceSort === "desc" ? "asc" : null;
+    if (state.balanceSort) state.strengthSort = null;
+    state.page = 1;
+    refreshRelatedTable();
+    const label = state.balanceSort === "desc" ? "已按余额从高到低排序（未获取排末尾）"
+      : state.balanceSort === "asc" ? "已按余额从低到高排序（未获取排末尾）"
       : "已恢复默认顺序";
     toast(label, false);
   }
@@ -6870,12 +7031,13 @@ $("#export-json").addEventListener("click", () => {
 });
 // 纯函数：从关联结果里挑出可导出的地址。地址库中已确认的交易所地址和
 // 验证者地址不导出，避免把公共地址当成待跟进钱包继续扩散。
-function selectExportableAddresses(rows) {
+function selectExportableAddresses(rows, minBalance = 0) {
   const keep = [];
   const seen = new Set();
   let skippedExchange = 0;
   let skippedValidator = 0;
   let skippedPublic = 0;
+  let skippedLowBalance = 0;
   for (const row of rows || []) {
     // 交易所/验证者/公共地址身份可能在多分类里（官方名单追加的 EXCHANGE），按全集判断。
     const names = [row.library_category, ...(row.library_categories || [])]
@@ -6894,10 +7056,20 @@ function selectExportableAddresses(rows) {
       continue;
     }
     if (!row.address || seen.has(row.address)) continue;
+    // 建库专用的最低余额阈值：低于阈值的低价值地址不导入；
+    // 余额未获取（null）保留，避免查询失败时误删真实关联。
+    const threshold = Number(minBalance) || 0;
+    if (threshold > 0) {
+      const value = balanceValueOf(row);
+      if (value !== null && value < threshold) {
+        skippedLowBalance += 1;
+        continue;
+      }
+    }
     seen.add(row.address);
     keep.push(row.address);
   }
-  return { addresses: keep, skippedExchange, skippedValidator, skippedPublic };
+  return { addresses: keep, skippedExchange, skippedValidator, skippedPublic, skippedLowBalance };
 }
 
 $("#export-addresses").addEventListener("click", () => {
@@ -7041,6 +7213,7 @@ $("#copy-machine").addEventListener("click", async () => {
 
 (async function bootstrap() {
   loadAmountFilter();
+  loadBalanceFilter();
   syncAmountFilterControls();
   // 取回上次查询用的起始地址（纯前端记忆，与登录/授权无关）。
   restoreSeed();

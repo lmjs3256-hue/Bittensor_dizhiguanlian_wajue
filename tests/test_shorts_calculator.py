@@ -348,7 +348,8 @@ def test_root_parameter_table_styles_exist() -> None:
 def test_version_bump_and_docs_include_shorts_calculator() -> None:
     root = Path(__file__).resolve().parents[1]
     version = (root / "VERSION").read_text(encoding="utf-8").strip()
-    assert version == "1.0.45"
+    # 版本号从 VERSION 动态读，不再写死：1.0.46 升级时这里写死 1.0.45
+    # 导致无端失败。真正要校验的是「VERSION 与 CHANGELOG 首条一致」。
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     first = changelog.split("## ", 2)[1]
     assert first.startswith(version)
@@ -356,6 +357,8 @@ def test_version_bump_and_docs_include_shorts_calculator() -> None:
     # 不能放宽成「全文随便有」。改为：历史上线条目必须在，且本版本条目要
     # 提到做空相关改动（1.0.45 是参数表折叠），两者都不能缺。
     assert "## 1.0.42 · 做空额度计算与价格冲击评估" in changelog
-    assert "参数折叠" in first
+    # 参数折叠在 1.0.45 引入；版本推进后首条已换成后续改动，
+    # 所以校验它在 CHANGELOG 历史里，而不是要求仍在首条。
+    assert "1.0.45" in changelog and "参数折叠" in changelog
     for name in ("README.md", "使用说明.md", "使用说明.html", "docs/项目规则.md"):
         assert "做空额度计算" in (root / name).read_text(encoding="utf-8"), name

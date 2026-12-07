@@ -16,6 +16,24 @@ RAO_PER_TAO = Decimal("1000000000")
 SYSTEM_PREFIX = "5EYCAe5"
 
 
+# 一次 state_getStorage 批量请求携带的地址数。实测 12 个地址约 0.5 秒，
+# 100 个地址也在 1~2 秒内；分批只是防止单次请求过大被节点拒绝。
+BALANCE_BATCH_SIZE = 100
+
+
+def _account_free_tao(value: Any) -> Decimal | None:
+    """从 System.Account 解码可用余额（rao → TAO）。空账户视为 0。"""
+    payload = getattr(value, "value", value)
+    data = payload.get("data", {}) if isinstance(payload, dict) else {}
+    if not isinstance(data, dict):
+        return None
+    try:
+        free = int(data.get("free", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    return Decimal(free) / RAO_PER_TAO
+
+
 async def _query_account_balances(
     url: str,
     addresses: list[str],
@@ -23,14 +41,15 @@ async def _query_account_balances(
     timeout_seconds: float = 12.0,
     total_timeout_seconds: float = 20.0,
 ) -> dict[str, Decimal | None]:
-    """Read current System.Account balances without indexing extra history.
+    """Read current System.Account free balances in *one batched RPC* per chunk.
 
     ``total_timeout_seconds`` bounds the *whole* batch (initialize + all
-    addresses). A slow/unreachable node must never hold the result hostage
-    after a long multi-round crawl has finished.
+    chunks). The old per-address ``substrate.query`` loop cost ~0.5s each plus
+    a ~2.5s handshake, so 40 addresses blew past the 12s result budget and most
+    rows ended up "未获取". ``query_multi`` fetches a whole chunk in a single
+    request (measured: 12 addresses in ~0.5s), which is why this rewrite is the
+    core fix for balances never showing up.
     """
-
-    import time
 
     deadline = time.monotonic() + max(0.5, total_timeout_seconds)
     substrate = AsyncSubstrateInterface(url)
@@ -40,21 +59,25 @@ async def _query_account_balances(
         if remaining <= 0:
             return result
         await asyncio.wait_for(substrate.initialize(), min(timeout_seconds, remaining))
-        for address in addresses:
+        for start in range(0, len(addresses), BALANCE_BATCH_SIZE):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
+            chunk = addresses[start:start + BALANCE_BATCH_SIZE]
             try:
-                value = await asyncio.wait_for(
-                    substrate.query("System", "Account", params=[address]),
-                    min(timeout_seconds, remaining),
+                keys = [
+                    await substrate.create_storage_key("System", "Account", [address])
+                    for address in chunk
+                ]
+                rows = await asyncio.wait_for(
+                    substrate.query_multi(keys), min(timeout_seconds, remaining)
                 )
-                payload = getattr(value, "value", value)
-                data = payload.get("data", {}) if isinstance(payload, dict) else {}
-                free = int(data.get("free", 0)) if isinstance(data, dict) else 0
-                result[address] = Decimal(free) / RAO_PER_TAO
+                for address, (_key, value) in zip(chunk, rows):
+                    result[address] = _account_free_tao(value)
             except Exception:
-                result[address] = None
+                # A failed chunk must not erase addresses resolved by other chunks.
+                for address in chunk:
+                    result.setdefault(address, None)
         return result
     finally:
         await substrate.close()

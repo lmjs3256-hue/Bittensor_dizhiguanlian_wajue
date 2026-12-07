@@ -70,6 +70,7 @@ from .relation_config import (
 from .taostats import (
     requests_per_minute,
     TaostatsAuthError,
+    TaostatsError,
     TaostatsRateLimitError,
     TaostatsUnavailableError,
     get_account_profile,
@@ -90,6 +91,12 @@ MAX_MANUAL_SCAN_BLOCKS = 16
 MAX_AUTO_SCAN_BLOCKS = 2000
 # 单轮查询默认发几个 Taostats 请求（读不到每分钟额度时的兜底）。
 MAX_TAOSTATS_REQUESTS_PER_QUERY = 5
+
+
+def _mask_address_for_message(address: str) -> str:
+    """地址掩码：头 4 + 尾 4，中间省略（项目地址显示约定）。"""
+    text = str(address or "")
+    return f"{text[:4]}…{text[-4:]}" if len(text) > 8 else text
 
 
 def taostats_request_budget() -> int:
@@ -113,9 +120,16 @@ def taostats_request_budget() -> int:
 
 
 MAX_EXCHANGE_BALANCE_CHECKS_PER_QUERY = 5
-# 结果合成阶段最多查这么多个地址的当前余额（起始地址优先，再按层级/金额）。
-# 分轮续查跑十几轮后关联地址可能上百个，逐个走 RPC 会让结果迟迟出不来。
-MAX_BALANCE_ADDRESSES_PER_RESULT = 40
+# 结果合成阶段批量查余额的地址上限（1.0.47）。
+
+# 批量 query_multi 一次请求能带 100 个地址、实测约 0.5~2 秒，所以上限从旧的
+# 40 提高到 200：既能覆盖绝大多数扫描结果，又不至于让超大结果集把单次请求
+# 撑爆。真正决定顺序的是「强关联优先 + 排除交易所/公共地址」，见
+# _pick_balance_addresses()。超限的地址保留在结果里、余额栏显示“未获取”，
+# 可由前台可见页的含质押总余额接口按需补查。
+MAX_BALANCE_ADDRESSES_PER_RESULT = 200
+# 强度档位排序权重，与前端 STRENGTH_RANK 一致（极强 > 强 > 中 > 弱 > 未知）。
+_BALANCE_STRENGTH_RANK = {"极强": 4, "强": 3, "中": 2, "弱": 1, "未知": 0}
 PUBLIC_MONTHLY_CREDIT_REFERENCE = 10_000
 # 历史记录只保留最近的若干条 / 总体积上限，避免一次重扫就把 SQLite 撑大。
 MAX_ARCHIVE_ROWS = 500
@@ -320,6 +334,46 @@ class RelationContext:
     # 画像是为了立刻把左栏填上，这几次请求必须从本轮 5 次额度里扣掉，
     # 否则同一分钟内 2 + 5 = 7 次会被本地 5 次/分钟的保护限速挡掉。
     prefetched_requests: int = 0
+
+
+def _pick_balance_addresses(
+    related: Iterable[Any],
+    *,
+    excluded_roles: set[str],
+    limit: int = MAX_BALANCE_ADDRESSES_PER_RESULT,
+) -> tuple[list[str], int]:
+    """选出要查余额的关联地址：强关联优先，交易所/公共地址不查。
+
+    用户 1.0.47 确认的口径：余额查询优先给强关联地址，交易所与公共地址是
+    关联终点、不是需要估值的目标，直接排除；被排除的地址仍保留在结果里，
+    只是余额栏显示"未获取"。排序键为（强度档位 desc, 累计金额 desc），
+    同档内大额在前；全部排除后返回空列表。
+
+    返回 ``(选中的地址列表, 因角色被排除的地址数)``。
+    """
+    if not excluded_roles:
+        ranked = list(related)
+    else:
+        ranked = [
+            row for row in related
+            if getattr(row, "address", "") not in excluded_roles
+        ]
+    excluded_count = len(list(related)) - len(ranked)
+
+    def sort_key(row: Any) -> tuple[int, float]:
+        rank = _BALANCE_STRENGTH_RANK.get(str(getattr(row, "strength", "") or ""), 0)
+        try:
+            total = float(getattr(row, "total_tao", 0) or 0)
+        except (TypeError, ValueError):
+            total = 0.0
+        return (-rank, -total)
+
+    ranked.sort(key=sort_key)
+    addresses = list(dict.fromkeys(
+        getattr(row, "address", "") for row in ranked
+        if getattr(row, "address", "")
+    ))
+    return addresses[:limit], excluded_count
 
 
 def _extend_unique(target: list[str], items: list[str]) -> None:
@@ -4524,6 +4578,70 @@ class LinkService:
             "warnings": warnings,
         }
 
+    def related_balance_totals(
+        self, addresses: Iterable[str], *, max_addresses: int = 50
+    ) -> dict[str, Any]:
+        """按需查询关联地址的**含质押总余额**（Taostats balance_total）。
+
+        只对前端当前可见页的地址逐地址查，靠 Taostats 自带的 5 分钟缓存
+        控制实际请求数；超过 ``max_addresses`` 的地址不查，交给调用方翻页
+        时再查。未配置 key / 限流 / 网络失败的地址返回 ``None``，调用方保留
+        链上自由余额显示，不误判为 0。
+
+        返回::
+            {
+              "balances": {address: total_tao|null},
+              "requested": N, "resolved": M, "api_requests": K,
+              "warnings": [...]
+            }
+        """
+
+        unique = list(dict.fromkeys(
+            address.strip() for address in addresses
+            if address and is_valid_ss58(str(address).strip())
+        ))
+        warnings: list[str] = []
+        limited = False
+        if len(unique) > max_addresses:
+            limited = True
+            warnings.append(
+                f"本次只查询前 {max_addresses} 个地址的含质押总余额"
+                f"（共 {len(unique)} 个），其余翻页时按需查询。"
+            )
+            unique = unique[:max_addresses]
+        balances: dict[str, Decimal | None] = {}
+        api_requests = 0
+        for address in unique:
+            try:
+                profile = get_account_profile(address)
+            except TaostatsAuthError as exc:
+                warnings.append(f"未取得 {_mask_address_for_message(address)} 的含质押余额：{exc}")
+                balances[address] = None
+                continue
+            except TaostatsError as exc:
+                warnings.append(f"未取得 {_mask_address_for_message(address)} 的含质押余额：{exc}")
+                balances[address] = None
+                continue
+            if profile.from_cache:
+                total = profile.balance_total_tao
+            else:
+                api_requests += 1
+                total = profile.balance_total_tao
+            balances[address] = (
+                Decimal(total) if total not in (None, "") else None
+            )
+        return {
+            "balances": {
+                address: (str(value) if value is not None else None)
+                for address, value in balances.items()
+            },
+            "requested": len(balances),
+            "resolved": sum(1 for value in balances.values() if value is not None),
+            "api_requests": api_requests,
+            "limited": limited,
+            "warnings": warnings,
+        }
+
     @staticmethod
     def _library_entries(db) -> list[LibraryEntry]:
         """把地址库读成关联引擎用的条目（只传人工命名，避免角色名被后四位覆盖）。"""
@@ -5842,6 +5960,8 @@ class LinkService:
         exchange_balance_checks = sum(
             value is not None for value in balances.values()
         )
+        # 先按无余额状态发现一次，拿到每个关联地址的强度 / 角色，
+        # 再据此挑「强关联优先、排除交易所/公共」的地址做批量余额查询。
         report = discover(
             seed,
             transfer_rows,
@@ -5856,8 +5976,18 @@ class LinkService:
             balances=balances,
             book_pair_stats=context.book_pair_stats,
         )
+        # 交易所 / 公共地址是关联终点，不参与余额估值；已确认、候选、
+        # 人工否定之外的角色都保留。起始地址始终查（左栏画像也用它）。
+        balance_role_excluded = (
+            set(exchange_addresses)
+            | set(unconfirmed_exchange_addresses)
+            | set(context.public_addresses)
+        )
+        picked_addresses, role_excluded_count = _pick_balance_addresses(
+            report.related, excluded_roles=balance_role_excluded
+        )
         if balance_budget_short:
-            # 额度已用完：只读取起始地址的余额（单次 RPC），不扩展到关联地址。
+            # 额度已用完：只读取起始地址的余额（单次批量），不扩展到关联地址。
             balance_addresses = (
                 [seed] if is_valid_ss58(seed) and seed not in balances else []
             )
@@ -5867,16 +5997,24 @@ class LinkService:
                     "这些地址的余额栏会显示“未获取”。"
                 )
         else:
-            all_balance_addresses = list(dict.fromkeys(
-                address
-                for address in [seed, *(row.address for row in report.related)]
-                if is_valid_ss58(address) and address not in balances
-            ))
-            balance_addresses = all_balance_addresses[:MAX_BALANCE_ADDRESSES_PER_RESULT]
-            if len(all_balance_addresses) > len(balance_addresses):
+            # 起始地址优先，其余按强度/金额排序；同批去重，避免重复 RPC。
+            balance_addresses = list(dict.fromkeys(
+                [seed, *picked_addresses]
+            )) if is_valid_ss58(seed) else list(picked_addresses)
+            balance_addresses = [
+                address for address in balance_addresses if address not in balances
+            ]
+            if len(balance_addresses) > MAX_BALANCE_ADDRESSES_PER_RESULT:
                 warnings.append(
-                    f"为尽快返回结果，本次只读取前 {len(balance_addresses)} 个地址的当前余额"
-                    f"（共 {len(all_balance_addresses)} 个）；其余地址余额栏显示“未获取”。"
+                    f"为尽快返回结果，本次优先读取强关联的 "
+                    f"{MAX_BALANCE_ADDRESSES_PER_RESULT} 个地址余额"
+                    f"（另有 {len(balance_addresses) - MAX_BALANCE_ADDRESSES_PER_RESULT} 个排在其后）；"
+                    "余额栏显示“未获取”的地址可在当前页按需查询含质押总余额。"
+                )
+                balance_addresses = balance_addresses[:MAX_BALANCE_ADDRESSES_PER_RESULT]
+            if role_excluded_count:
+                warnings.append(
+                    f"{role_excluded_count} 个交易所/公共地址作为关联终点，未查询余额。"
                 )
         if balance_addresses and include_balances:
             ttl = balance_ttl()
@@ -5896,6 +6034,7 @@ class LinkService:
                 warnings.append(
                     "部分起始地址或关联地址未能读取当前余额；余额栏会显示“未获取”。"
                 )
+            # 余额回填：role / 强度可能随余额变化（如疑似交易所判定），重跑一次。
             report = discover(
                 seed,
                 transfer_rows,

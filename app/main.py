@@ -1088,6 +1088,12 @@ class SeedProfileInput(BaseModel):
     data_source: str = Field(default="taostats", pattern="^(local|taostats)$")
 
 
+class RelatedBalancesInput(BaseModel):
+    """按需查询当前可见页关联地址的含质押总余额。"""
+
+    addresses: list[str] = Field(default_factory=list, max_length=50)
+
+
 class ShortsQuoteInput(BaseModel):
     """做空额度计算：必填子网编号；做空额度留空时用当前剩余额度做场景。"""
 
@@ -2621,6 +2627,19 @@ def seed_profile(
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/relations/balances")
+def related_balances(
+    payload: RelatedBalancesInput,
+    svc: Annotated[LinkService, Depends(service)],
+):
+    """按需查询关联地址的含质押总余额（Taostats balance_total）。
+
+    只查前端当前可见页的地址、走 Taostats 5 分钟缓存；未配置 key / 限流 /
+    失败时对应地址返回 null，前端保留链上自由余额，不误判为 0。
+    """
+    return svc.related_balance_totals(payload.addresses)
 
 
 def _shorts_chain_rpc(method: str, params: list[Any]) -> Any:

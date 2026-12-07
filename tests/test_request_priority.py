@@ -195,8 +195,13 @@ def test_balance_lookup_covers_related_addresses_when_budget_remains(monkeypatch
 
 
 def test_finalize_caps_balance_addresses_when_many_related(monkeypatch):
-    """跑完多轮后关联地址很多时，余额 RPC 只查前 N 个，避免结果迟迟不返回。"""
-    neighbors = [f"neighbor-{index}" for index in range(60)]
+    """关联地址超过上限时，批量余额 RPC 只查前 N 个，避免请求撑爆。
+
+    1.0.47 起余额查询改为 query_multi 批量、上限从 40 提到 200，
+    所以这里用超过新上限的地址数，继续验证"超限截断"这条约束仍成立。
+    """
+    cap = service_module.MAX_BALANCE_ADDRESSES_PER_RESULT
+    neighbors = [f"neighbor-{index}" for index in range(cap + 5)]
     balance_calls: list[list[str]] = []
 
     def fake_transfer(address, page):
@@ -223,12 +228,12 @@ def test_finalize_caps_balance_addresses_when_many_related(monkeypatch):
             service = LinkService(database, "wss://example.invalid")
             result = run_relations(monkeypatch, depth=1, service=service)
 
-            assert len(result["related"]) == 60
+            assert len(result["related"]) == cap + 5
             assert balance_calls
             assert all(
                 len(calls) <= service_module.MAX_BALANCE_ADDRESSES_PER_RESULT
                 for calls in balance_calls
             )
-            assert any("只读取前" in warning for warning in result["warnings"])
+            assert any("优先读取强关联" in warning for warning in result["warnings"])
         finally:
             database.engine.dispose()

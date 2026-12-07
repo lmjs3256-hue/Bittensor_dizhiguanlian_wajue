@@ -1278,6 +1278,23 @@ header { align-items:flex-start; }
 .sort-arrow { font-size:10px; opacity:.85; }
 .strength-sort.active .sort-arrow { opacity:1; font-weight:700; }
 
+/* 余额排序 / 余额列（1.0.47） */
+.balance-sort {
+  display:inline-flex; align-items:center; gap:4px;
+  width:100%; padding:9px 6px; cursor:pointer;
+  font:inherit; font-weight:650; color:var(--muted);
+  background:transparent; border:0; border-radius:6px; white-space:nowrap;
+}
+.balance-sort:hover { color:var(--accent); background:var(--accent-soft); }
+.balance-sort.active { color:var(--accent); }
+.balance-sort.active .sort-arrow { opacity:1; font-weight:700; }
+.balance-cell { display:inline-flex; align-items:center; gap:5px; }
+.balance-cell.balance-missing { color:var(--muted); }
+.balance-staked-dot { width:6px; height:6px; border-radius:50%; background:var(--accent); display:inline-block; }
+.balance-kind { display:block; font-size:10px; color:var(--muted); line-height:1.1; }
+.result-filter.balance-filter { gap:6px; }
+.result-filter.balance-filter input { width:92px; padding:7px 9px; }
+
 /* 每分钟额度设置（0.8.32）
    升级套餐后额度会变，但 Taostats 没有接口能问出"这把 key 每分钟多少"，
    只能由用户声明。单占一行，和 key 列表区分开。 */
