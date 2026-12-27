@@ -524,6 +524,9 @@ app = FastAPI(
     version=VERSION_INFO["version"],
     lifespan=lifespan,
 )
+# 自动识别某把 key 额度耗尽/鉴权失效后，立即把停用状态落盘，
+# 保证服务重启后仍跳过这把 key，不会回到「每次只用第一把」的死循环。
+taostats.set_key_disable_persister(settings_store.save_key_disabled)
 app.mount("/static", StaticFiles(directory=str(ROOT / "static")), name="static")
 SERVICE = LinkService(DATABASE, CONFIG.rpc_url)
 JOBS = RelationJobManager()
@@ -1667,6 +1670,8 @@ class ApiKeyEntry(BaseModel):
     # 已保存过的 key 用 id 引用（服务端从不回显明文，前端拿不到原文）。
     # 新加的 key 才带 key 字段。
     id: str = Field(default="", max_length=32)
+    disabled: bool = False
+    disabled_reason: str = Field(default="", max_length=160)
 
 
 class ApiKeyPoolInput(BaseModel):
@@ -1731,14 +1736,26 @@ def save_taostats_keys(payload: ApiKeyPoolInput, request: Request):
     # 明文只在服务端内存里有；按 id 从这里取回，避免让明文穿过浏览器。
     secrets_by_id = {state.key_id: state.secret for state in taostats._key_pool}
 
-    entries: list[dict[str, str]] = []
+    entries: list[dict[str, Any]] = []
     for item in payload.keys:
         label = item.label.strip()
+        disabled = bool(item.disabled)
+        disabled_reason = item.disabled_reason.strip()
         if item.key.strip():
-            entries.append({"key": item.key.strip(), "label": label})
+            entries.append({
+                "key": item.key.strip(),
+                "label": label,
+                "disabled": disabled,
+                "disabled_reason": disabled_reason,
+            })
             continue
         if item.id and item.id in secrets_by_id:
-            entries.append({"key": secrets_by_id[item.id], "label": label or existing[item.id].get("label", "")})
+            entries.append({
+                "key": secrets_by_id[item.id],
+                "label": label or existing[item.id].get("label", ""),
+                "disabled": disabled,
+                "disabled_reason": disabled_reason or existing[item.id].get("disabled_reason", ""),
+            })
         # id 无效且没有明文：跳过，不报错（前端可能传了过期状态）
 
     if len(entries) > 20:
@@ -1749,10 +1766,12 @@ def save_taostats_keys(payload: ApiKeyPoolInput, request: Request):
 
     storage = settings_store.save_api_keys(entries)
     taostats.set_key_pool(entries)
-    # 池里第一把同时作为「单 key 兼容路径」的那一把：诊断、导出等只认单个
-    # key 的地方行为不变；池被清空时退回未配置。
-    if entries:
-        configure_taostats_api_key(entries[0]["key"])
+    # 单 key 兼容路径指向第一把未停用的 key；全停用则退回第一把，
+    # 但请求链路已统一走 key 池自动切换，不再固定打在第一把上。
+    active = next((item for item in entries if not item["disabled"]), None)
+    chosen = active or (entries[0] if entries else None)
+    if chosen:
+        configure_taostats_api_key(chosen["key"])
     else:
         clear_taostats_api_key()
     return {

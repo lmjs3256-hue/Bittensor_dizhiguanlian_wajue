@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import hashlib
 import json
 import os
 import tempfile
+import threading
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -510,31 +512,50 @@ def _decode_secret(record: Any) -> str | None:
         return None
 
 
-def save_api_keys(entries: list[dict[str, str]]) -> str:
-    """保存 key 池。``entries`` 形如 ``[{"key": "...", "label": "主号"}]``。
+_keys_lock = threading.Lock()
+
+
+def _key_fingerprint(secret: str) -> str:
+    """与 taostats._key_fingerprint 一致，用于按 id 定位停用状态。"""
+
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()[:10]
+
+
+def _save_api_keys_unlocked(entries: list[dict[str, Any]]) -> str:
+    """保存 key 池（调用方须持有 ``_keys_lock``）。
+
+    每项可带 ``disabled`` / ``disabled_reason``：额度耗尽的 key 停用后仍留在池里，
+    重启服务时不会被自动重新选用。
 
     返回存储方式：有任一把用了明文就是 ``plain``，全加密是 ``dpapi``，
     什么都没存是 ``none``。
     """
 
-    records: list[dict[str, str]] = []
+    records: list[dict[str, Any]] = []
     encs: set[str] = set()
     for item in entries or []:
         secret = str((item or {}).get("key") or "").strip()
         if not secret:
             continue
-        record = _encode_secret(secret)
+        record: dict[str, Any] = _encode_secret(secret)
         record["label"] = str((item or {}).get("label") or "").strip()[:40]
+        if (item or {}).get("disabled"):
+            record["disabled"] = True
+            record["disabled_reason"] = str((item or {}).get("disabled_reason") or "").strip()[:160]
         records.append(record)
-        encs.add(record["enc"])
+        encs.add(str(record["enc"]))
     data = _read()
     data["version"] = 1
     if records:
         data[_KEYS_FIELD] = records
     else:
         data.pop(_KEYS_FIELD, None)
-    # 同步老字段：让只认单个 key 的旧代码（导出、诊断）仍能工作。
-    if records:
+    # 同步老字段：让只认单个 key 的旧代码（导出、诊断）仍能工作；
+    # 优先指向第一把未停用的 key，避免老路径死盯已耗尽的那把。
+    active = next((r for r in records if not r.get("disabled")), None)
+    if active:
+        data[_SECRET_FIELD] = {"enc": active["enc"], "data": active["data"]}
+    elif records:
         data[_SECRET_FIELD] = {
             "enc": records[0]["enc"],
             "data": records[0]["data"],
@@ -548,29 +569,86 @@ def save_api_keys(entries: list[dict[str, str]]) -> str:
     return "plain" if "plain" in encs else "dpapi"
 
 
-def load_api_keys() -> list[dict[str, str]]:
-    """读出 key 池，返回 ``[{"key": "...", "label": "..."}]``。
+def save_api_keys(entries: list[dict[str, Any]]) -> str:
+    """保存 key 池；与自动停用落盘共用一把锁，避免并发互相覆盖。"""
+
+    with _keys_lock:
+        return _save_api_keys_unlocked(entries)
+
+
+def load_api_keys() -> list[dict[str, Any]]:
+    """读出 key 池，返回 ``[{"key": "...", "label": "...", "disabled": ...}]``。
 
     新字段为空时回退到老的单 key 字段——升级用户不会突然"没配置 key"。
     """
 
     records = _read().get(_KEYS_FIELD)
-    result: list[dict[str, str]] = []
+    result: list[dict[str, Any]] = []
     if isinstance(records, list):
         for record in records:
             secret = _decode_secret(record)
             if not secret:
                 continue
             label = ""
+            disabled = False
+            disabled_reason = ""
             if isinstance(record, dict):
                 label = str(record.get("label") or "").strip()
-            result.append({"key": secret, "label": label})
+                disabled = bool(record.get("disabled"))
+                disabled_reason = str(record.get("disabled_reason") or "").strip()
+            result.append(
+                {
+                    "key": secret,
+                    "label": label,
+                    "disabled": disabled,
+                    "disabled_reason": disabled_reason,
+                }
+            )
     if result:
         return result
     single = load_api_key()
     if single:
-        return [{"key": single, "label": ""}]
+        return [{"key": single, "label": "", "disabled": False, "disabled_reason": ""}]
     return []
+
+
+def save_key_disabled(key_id: str, disabled: bool, reason: str = "") -> bool:
+    """自动停用/恢复某把 key 并立即落盘；按 key 指纹匹配，不接触明文。"""
+
+    with _keys_lock:
+        return _save_key_disabled_unlocked(key_id, disabled, reason)
+
+
+def _save_key_disabled_unlocked(key_id: str, disabled: bool, reason: str = "") -> bool:
+    """更新单把 key 的停用状态（调用方须持有 ``_keys_lock``）。"""
+
+    data = _read()
+    records = data.get(_KEYS_FIELD)
+    if not isinstance(records, list):
+        return False
+    changed = False
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        secret = _decode_secret(record)
+        if not secret or _key_fingerprint(secret) != key_id:
+            continue
+        if disabled:
+            record["disabled"] = True
+            record["disabled_reason"] = str(reason or "").strip()[:160]
+        else:
+            record.pop("disabled", None)
+            record.pop("disabled_reason", None)
+        changed = True
+        break
+    if not changed:
+        return False
+    active = next((r for r in records if isinstance(r, dict) and not r.get("disabled")), None)
+    fallback = next((r for r in records if isinstance(r, dict)), None)
+    chosen = active or fallback
+    if chosen:
+        data[_SECRET_FIELD] = {"enc": chosen["enc"], "data": chosen["data"]}
+    return _write(data)
 
 
 def api_keys_storage_kind() -> str:

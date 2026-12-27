@@ -173,6 +173,10 @@ class KeyState:
     cooldown_until: float = 0.0
     last_error: str = ""
     requests_total: int = 0
+    # 月度额度耗尽 / 鉴权失效属于持续性故障，不能靠 10 分钟冷却自愈，
+    # 必须显式停用并落盘，直到用户充值后在页面点「启用」。
+    disabled: bool = False
+    disabled_reason: str = ""
 
     @property
     def masked(self) -> str:
@@ -192,8 +196,8 @@ class KeyState:
         # 改了全局也读不到。这里显式在调用时读。
         if limit is None:
             limit = LOCAL_REQUESTS_PER_MINUTE
-        if now < self.cooldown_until:
-            return -1  # 冷却中，视为不可用
+        if self.disabled or now < self.cooldown_until:
+            return -1  # 停用或冷却中，视为不可用
         return max(0, limit - self.used_in_window(now))
 
     def reserve(self, now: float, limit: int | None = None) -> None:
@@ -203,6 +207,16 @@ class KeyState:
 
 _key_pool: list[KeyState] = []
 _key_cursor = 0
+# 由 main.py 注入的持久化回调：自动停用某把 key 后写回 settings.json。
+# 默认为 None，避免纯单元测试污染真实本机配置。
+_key_disable_persister: Any = None
+
+
+def set_key_disable_persister(callback: Any) -> None:
+    """设置「key 停用状态」落盘回调（签名：key_id, disabled, reason）。"""
+
+    global _key_disable_persister
+    _key_disable_persister = callback
 
 
 def _key_fingerprint(secret: str) -> str:
@@ -234,6 +248,11 @@ def set_key_pool(entries: list[dict[str, str]]) -> list[dict[str, Any]]:
         if state is None:
             state = KeyState(key_id=key_id, secret=secret)
         state.label = str((item or {}).get("label") or "").strip()
+        # 显式传了 disabled 就以页面/持久化状态为准；没传则沿用运行时状态，
+        # 避免重复保存把「已停用」的 key 悄悄复活。
+        if "disabled" in (item or {}):
+            state.disabled = bool((item or {}).get("disabled"))
+            state.disabled_reason = str((item or {}).get("disabled_reason") or "").strip()[:160]
         prepared.append(state)
     with _lock:
         _key_pool = prepared
@@ -258,6 +277,8 @@ def key_pool_status() -> list[dict[str, Any]]:
                 "cooldown_seconds": max(0, int(state.cooldown_until - now)),
                 "requests_total": state.requests_total,
                 "last_error": state.last_error,
+                "disabled": state.disabled,
+                "disabled_reason": state.disabled_reason,
             }
         )
     return items
@@ -288,19 +309,34 @@ def _pick_key(now: float) -> KeyState | None:
 
 
 def _note_key_failure(key_id: str, exc: Exception) -> None:
-    """记一次失败：限流冷却 60 秒，鉴权失败冷却 10 分钟。"""
+    """记一次失败：限流冷却 60 秒；鉴权/额度耗尽则长期停用并落盘。
+
+    月度额度用完不会在 10 分钟内自愈，只做冷却会让同一把 key 反复被选中、
+    反复掐断扫描。这里把它显式停用（页面可手动启用），并通知设置持久化层。
+    """
 
     now = time.monotonic()
+    persist: tuple[str, bool, str] | None = None
     with _lock:
         for state in _key_pool:
             if state.key_id != key_id:
                 continue
+            reason = f"{type(exc).__name__}: {exc}"[:160]
+            state.last_error = reason
             if isinstance(exc, TaostatsAuthError):
                 state.cooldown_until = now + _KEY_COOLDOWN_AUTH
+                state.disabled = True
+                state.disabled_reason = reason
+                persist = (key_id, True, reason)
             else:
                 state.cooldown_until = now + _KEY_COOLDOWN_RATE_LIMIT
-            state.last_error = f"{type(exc).__name__}: {exc}"[:160]
             break
+    if persist is not None and _key_disable_persister is not None:
+        try:
+            _key_disable_persister(*persist)
+        except Exception:
+            # 落盘失败不能反过来打断正在切换 key 的查询请求。
+            pass
 
 
 def reset_key_pool_for_tests() -> None:
@@ -642,6 +678,13 @@ def clear_api_key() -> None:
 
 
 def _configured_api_key() -> str:
+    # 池非空时不再固定返回第一把：单 key 兼容路径（诊断、导出）也应跟随
+    # 当前可用的 key，否则第一把额度用完后这些地方仍反复打在它身上。
+    with _lock:
+        pool = list(_key_pool)
+    if pool:
+        selected = _pick_key(time.monotonic())
+        return (selected or pool[0]).secret
     with _lock:
         if _key_override_active:
             return _key_override or ""
@@ -662,17 +705,9 @@ def get_active_validator_addresses() -> tuple[set[str], bool]:
         if _validator_cache and now - _validator_cache[0] < CACHE_TTL_SECONDS:
             return set(_validator_cache[1]), True
 
-    key_id, api_key = _acquire_key()
-    if not api_key:
-        raise TaostatsAuthError(
-            "未配置 Taostats API key，无法自动读取验证者名单。"
-        )
-    try:
-        response = _request_get(VALIDATORS_ACTIVE_URL, api_key=api_key)
-    except httpx.HTTPError as exc:
-        raise TaostatsUnavailableError(
-            f"Taostats 验证者名单请求失败：{exc}", request_made=True
-        ) from exc
+    response, key_id, api_key = _get_with_key_fallback(
+        VALIDATORS_ACTIVE_URL, label="验证者名单"
+    )
     if response.status_code in {401, 403}:
         _record_key_failure(
             key_id, TaostatsAuthError("key 无效", status_code=response.status_code)
@@ -738,17 +773,9 @@ def get_exchange_addresses() -> tuple[list[dict[str, str]], bool]:
         if _exchange_cache and now - _exchange_cache[0] < CACHE_TTL_SECONDS:
             return [dict(row) for row in _exchange_cache[1]], True
 
-    key_id, api_key = _acquire_key()
-    if not api_key:
-        raise TaostatsAuthError(
-            "未配置 Taostats API key，无法同步交易所地址。"
-        )
-    try:
-        response = _request_get(EXCHANGE_ADDRESSES_URL, api_key=api_key)
-    except httpx.HTTPError as exc:
-        raise TaostatsUnavailableError(
-            f"Taostats 交易所地址请求失败：{exc}", request_made=True
-        ) from exc
+    response, key_id, api_key = _get_with_key_fallback(
+        EXCHANGE_ADDRESSES_URL, label="交易所地址"
+    )
     if response.status_code in {401, 403}:
         _record_key_failure(
             key_id, TaostatsAuthError("key 无效", status_code=response.status_code)
@@ -899,6 +926,11 @@ def _acquire_key() -> tuple[str, str]:
         # 全都在冷却：把最早恢复的那把报给用户，比一句"请稍后"有用。
         with _lock:
             pool = list(_key_pool)
+        if pool and all(item.disabled for item in pool):
+            raise TaostatsAuthError(
+                "所有 Taostats API key 均已停用或本月额度耗尽，请在「Taostats API key」"
+                "面板启用可用 key 或补充新 key。"
+            )
         soonest = min(pool, key=lambda s: s.cooldown_until) if pool else None
         wait = max(1, int(soonest.cooldown_until - now)) if soonest else 60
         raise TaostatsRateLimitError(
@@ -917,6 +949,105 @@ def _reserve_request() -> None:
 def _record_key_failure(key_id: str, exc: Exception) -> None:
     if key_id:
         _note_key_failure(key_id, exc)
+
+
+# 月度额度耗尽的响应体特征（Taostats 未在文档中固定状态码，故同时看关键词）。
+_QUOTA_BODY_MARKERS = (
+    "quota",
+    "credit",
+    "exhausted",
+    "monthly",
+    "limit reached",
+    "payment required",
+    "insufficient",
+)
+
+
+def _key_unavailable_reason(response: Any) -> str:
+    """判断这个 HTTP 响应是否由当前 key 自身不可用导致。
+
+    返回空串表示不是 key 的问题（如 5xx / 业务错误），不该换 key 重试。
+    """
+
+    code = int(response.status_code)
+    if code in {401, 403, 402}:
+        return f"HTTP {code}"
+    if code == 429:
+        return "429"
+    if code >= 400:
+        try:
+            body = str(getattr(response, "text", "") or "")[:2000].lower()
+        except Exception:
+            body = ""
+        if any(marker in body for marker in _QUOTA_BODY_MARKERS):
+            return f"HTTP {code} 额度耗尽"
+    return ""
+
+
+def _get_with_key_fallback(
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    label: str = "",
+) -> tuple[Any, str, str]:
+    """发一次 GET；当前 key 额度耗尽/鉴权失败/429 时当场换下一把 key 重试。
+
+    返回 ``(response, key_id, api_key)``。只有池内所有 key 都不可用时才抛异常，
+    不再把「单把 key 失效」升级成终止整个扫描作业的 fatal 错误。
+    """
+
+    # 出站连接已熔断时直接快速失败，不把池里每把 key 的本地窗口都白占一遍。
+    now = time.monotonic()
+    with _proxy_state_lock:
+        if now < _outbound_circuit_until:
+            remaining = max(1, int(_outbound_circuit_until - now))
+            raise TaostatsUnavailableError(
+                f"Taostats {label}请求失败：出站连接近期连续失败，"
+                f"已快速熔断，约 {remaining} 秒后重试",
+                request_made=True,
+            )
+    with _lock:
+        pool_size = max(1, len(_key_pool))
+    last_exc: Exception | None = None
+    for _ in range(pool_size):
+        key_id, api_key = _acquire_key()
+        if not api_key:
+            raise TaostatsAuthError(
+                "未配置 Taostats API key。请在页面中的 Taostats 设置里填写并保存。"
+            )
+        try:
+            response = _request_get(url, api_key=api_key, params=params)
+        except httpx.HTTPError as exc:
+            raise TaostatsUnavailableError(
+                f"Taostats {label}请求失败：{exc}", request_made=True
+            ) from exc
+        reason = _key_unavailable_reason(response)
+        if not reason:
+            return response, key_id, api_key
+        if reason == "429":
+            exc = TaostatsRateLimitError(
+                "Taostats 返回限流，请稍后重试。",
+                request_made=True,
+                status_code=response.status_code,
+            )
+        else:
+            detail = "，本月额度可能已用完" if response.status_code == 402 or "额度耗尽" in reason else ""
+            exc = TaostatsAuthError(
+                "Taostats API key 无效或没有访问权限" + detail + "。",
+                request_made=True,
+                status_code=response.status_code,
+            )
+        _record_key_failure(key_id, exc)
+        last_exc = exc
+    with _lock:
+        all_disabled = bool(_key_pool) and all(item.disabled for item in _key_pool)
+    if all_disabled:
+        raise TaostatsAuthError(
+            "所有 Taostats API key 均已停用或本月额度耗尽，请在「Taostats API key」"
+            "面板启用可用 key 或补充新 key。"
+        )
+    assert last_exc is not None
+    raise last_exc
 
 
 def get_transfer_page(address: str, page: int = 1) -> TransferPage:
@@ -956,12 +1087,6 @@ def get_transfer_page_query(
         if cached:
             _cache.pop(key, None)
 
-    key_id, api_key = _acquire_key()
-    if not api_key:
-        raise TaostatsAuthError(
-            "未配置 Taostats API key。请在页面中的 Taostats 设置里填写并保存。"
-        )
-
     params: dict[str, Any] = {"network": "finney", "page": page, "limit": limit}
     if address:
         params["address"] = address
@@ -970,12 +1095,7 @@ def get_transfer_page_query(
     if to_address:
         params["to"] = to_address
 
-    try:
-        response = _request_get(API_URL, api_key=api_key, params=params)
-    except httpx.HTTPError as exc:
-        raise TaostatsUnavailableError(
-            f"Taostats 请求失败：{exc}", request_made=True
-        ) from exc
+    response, key_id, api_key = _get_with_key_fallback(API_URL, params=params)
 
     if response.status_code in {401, 403}:
         _record_key_failure(
@@ -1059,26 +1179,15 @@ def get_stake_transfer_page(address: str, page: int = 1) -> TransferPage:
         if cached:
             _stake_cache.pop(key, None)
 
-    key_id, api_key = _acquire_key()
-    if not api_key:
-        raise TaostatsAuthError(
-            "未配置 Taostats API key。请在页面中的 Taostats 设置里填写并保存。"
-        )
-    try:
-        response = _request_get(
-            STAKE_EVENTS_URL,
-            api_key=api_key,
-            params={
-                "coldkey": address,
-                "is_transfer": "true",
-                "page": page,
-                "limit": 200,
-            },
-        )
-    except httpx.HTTPError as exc:
-        raise TaostatsUnavailableError(
-            f"Taostats 请求失败：{exc}", request_made=True
-        ) from exc
+    response, key_id, api_key = _get_with_key_fallback(
+        STAKE_EVENTS_URL,
+        params={
+            "coldkey": address,
+            "is_transfer": "true",
+            "page": page,
+            "limit": 200,
+        },
+    )
 
     if response.status_code in {401, 403}:
         _record_key_failure(
@@ -1152,18 +1261,9 @@ def get_account_profile(address: str) -> AccountProfile:
         if cached:
             _profile_cache.pop(address, None)
 
-    key_id, api_key = _acquire_key()
-    if not api_key:
-        raise TaostatsAuthError("未配置 Taostats API key。")
-    try:
-        response = _request_get(
-            f"{ACCOUNT_DETAIL_URL}/{address}",
-            api_key=api_key,
-        )
-    except httpx.HTTPError as exc:
-        raise TaostatsUnavailableError(
-            f"Taostats 账户资料请求失败：{exc}", request_made=True
-        ) from exc
+    response, key_id, api_key = _get_with_key_fallback(
+        f"{ACCOUNT_DETAIL_URL}/{address}", label="账户资料"
+    )
 
     if response.status_code in {401, 403}:
         _record_key_failure(
@@ -1248,21 +1348,10 @@ def get_stake_event_total(address: str) -> tuple[int, bool]:
         if cached:
             _stake_total_cache.pop(key, None)
 
-    key_id, api_key = _acquire_key()
-    if not api_key:
-        raise TaostatsAuthError(
-            "未配置 Taostats API key。请在页面中的 Taostats 设置里填写并保存。"
-        )
-    try:
-        response = _request_get(
-            STAKE_EVENTS_URL,
-            api_key=api_key,
-            params={"coldkey": address, "action": "all", "page": 1, "limit": 1},
-        )
-    except httpx.HTTPError as exc:
-        raise TaostatsUnavailableError(
-            f"Taostats 请求失败：{exc}", request_made=True
-        ) from exc
+    response, key_id, api_key = _get_with_key_fallback(
+        STAKE_EVENTS_URL,
+        params={"coldkey": address, "action": "all", "page": 1, "limit": 1},
+    )
 
     if response.status_code in {401, 403}:
         _record_key_failure(

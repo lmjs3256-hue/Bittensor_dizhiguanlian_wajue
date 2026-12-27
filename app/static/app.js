@@ -635,10 +635,11 @@ function renderKeyPool() {
   const capacity = $("#keypool-capacity");
   if (!list) return;
   const items = state.keyPool;
+  const activeCount = items.filter((item) => !item.disabled).length;
   if (capacity) {
     const perKey = state.keyPoolPerKey || 5;
     capacity.textContent = items.length
-      ? `${items.length} 把 · 合计 ${items.length * perKey} 次/分钟`
+      ? `${items.length} 把 · 可用 ${activeCount} 把 · 合计 ${activeCount * perKey} 次/分钟`
       : "还没有 key";
   }
   if (!items.length) {
@@ -654,16 +655,20 @@ function renderKeyPool() {
       const label = esc(item.label || "未命名");
       const cooling = Number(item.cooldown_seconds || 0);
       const remain = item._new ? "-" : `${item.remaining}/${state.keyPoolPerKey || 5}`;
-      const tone = cooling > 0 ? "warn" : item._new ? "muted" : "";
-      const note = cooling > 0
-        ? `冷却中 ${cooling} 秒${item.last_error ? ` · ${esc(item.last_error)}` : ""}`
-        : item._new
-          ? "保存后才会计入额度"
-          : `本分钟剩余 ${remain}`;
+      const disabled = Boolean(item.disabled);
+      const tone = disabled ? "off" : cooling > 0 ? "warn" : item._new ? "muted" : "";
+      const note = disabled
+        ? `已停用${item.disabled_reason ? ` · ${esc(item.disabled_reason)}` : "（手动停用）"}`
+        : cooling > 0
+          ? `冷却中 ${cooling} 秒${item.last_error ? ` · ${esc(item.last_error)}` : ""}`
+          : item._new
+            ? "保存后才会计入额度"
+            : `本分钟剩余 ${remain}`;
       return `<div class="keypool-row${tone ? " " + tone : ""}">
         <span class="keypool-label">${label}</span>
         <code class="keypool-mask">${masked}</code>
         <span class="keypool-usage">${note}</span>
+        <button class="ghost keypool-toggle" type="button" data-keypool-toggle="${index}" title="${disabled ? "启用这把 key（点「保存全部 key」后生效）" : "停用这把 key，避免反复打到失效额度（点「保存全部 key」后生效）"}">${disabled ? "启用" : "停用"}</button>
         <button class="ghost keypool-remove" type="button" data-keypool-remove="${index}" title="从列表移除（点「保存全部 key」后生效）">移除</button>
       </div>`;
     })
@@ -701,8 +706,18 @@ async function saveKeyPool(button) {
     // 标记"保留这一把"，新加的才带明文。服务端按 id 从内存取回原文。
     const payload = state.keyPool.map((item) =>
       item._new
-        ? { key: item.key, label: item.label || "" }
-        : { id: item.id, label: item.label || "" }
+        ? {
+            key: item.key,
+            label: item.label || "",
+            disabled: Boolean(item.disabled),
+            disabled_reason: item.disabled_reason || "",
+          }
+        : {
+            id: item.id,
+            label: item.label || "",
+            disabled: Boolean(item.disabled),
+            disabled_reason: item.disabled_reason || "",
+          }
     );
     const result = await api("/api/settings/taostats/keys", {
       method: "POST",
@@ -711,9 +726,10 @@ async function saveKeyPool(button) {
     await loadKeyPool();
     showTaostatsKeyStatus(result.configured, result.storage);
     const perKey = state.keyPoolPerKey || 5;
+    const activeCount = state.keyPool.filter((item) => !item.disabled).length;
     toast(
       state.keyPool.length
-        ? `已保存 ${state.keyPool.length} 把 key，合计 ${state.keyPool.length * perKey} 次/分钟。`
+        ? `已保存 ${state.keyPool.length} 把 key，其中 ${activeCount} 把可用，合计 ${activeCount * perKey} 次/分钟。`
         : "已清空所有 key。",
       false
     );
@@ -6613,6 +6629,18 @@ $("#watch-log-filter").addEventListener("change", loadWatchLogs);
 $("#export-library-all").addEventListener("click", () => exportLibrary("all"));
 $("#export-library-selected").addEventListener("click", () => exportLibrary("selected"));
 document.addEventListener("click", (event) => {
+  // key 池：停用/启用只改前端列表，点「保存全部 key」才真正落库。
+  const keyToggle = event.target.closest("[data-keypool-toggle]");
+  if (keyToggle) {
+    const index = Number(keyToggle.dataset.keypoolToggle);
+    if (Number.isInteger(index) && index >= 0 && index < state.keyPool.length) {
+      const item = state.keyPool[index];
+      item.disabled = !item.disabled;
+      item.disabled_reason = item.disabled ? "手动停用" : "";
+      renderKeyPool();
+    }
+    return;
+  }
   // key 池：移除某一行只改前端列表，点「保存全部 key」才真正落库。
   const keyRemove = event.target.closest("[data-keypool-remove]");
   if (keyRemove) {
