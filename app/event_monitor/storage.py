@@ -446,6 +446,11 @@ class Store:
         item = dict(row)
         item["details"] = json.loads(item.pop("details_json"))
         item["raw_data"] = json.loads(item.pop("raw_data_json"))
+        # 全网级重点事件（如主网区块恢复，netuid=0 无法 join subnet_profiles）
+        # 在 details.priority_level 里自带重点级别，取两者较大值，供前端「· 重点」与动效使用。
+        detail_priority = int(item["details"].get("priority_level") or 0)
+        if detail_priority > int(item.get("priority_level") or 0):
+            item["priority_level"] = detail_priority
         return item
 
     def create_event(self, event: dict[str, Any]) -> tuple[dict[str, Any], bool]:

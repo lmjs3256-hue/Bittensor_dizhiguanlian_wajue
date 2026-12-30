@@ -69,6 +69,16 @@ SHORTS_ENABLED_STORAGE_CANDIDATES = (
 )
 SHORTS_ENABLED_CURSOR = "chain:shorts-enabled:v1"
 SHORTS_ENABLED_EVENT_NAME = "SubtensorModule.ShortsEnabled"
+# 主网区块活性重点监控（1.0.49）：因安全问题主网停块时，先推「全网 主网区块停止出块」
+# 告警确认监控生效，一旦 best_height 重新增长立即推「全网 主网区块已恢复出块」重点事件。
+# 判定基于 chain_getHeader 的 best_height 与上次前进时刻，阈值远大于正常 12 秒出块间隔，
+# 避免 RPC 抖动误报；首次观察只建基线，停块/恢复各自在一个周期内幂等推送一次。
+MAINNET_BLOCK_CURSOR = "chain:mainnet-block-liveness:v1"
+MAINNET_BLOCK_SETTINGS_CURSOR = "watch:mainnet-block-monitor"
+MAINNET_BLOCK_STALL_SECONDS = 90
+MAINNET_BLOCK_HALT_EVENT_NAME = "Chain.MainnetBlockHalted"
+MAINNET_BLOCK_RESUME_EVENT_NAME = "Chain.MainnetBlockResumed"
+MAINNET_BLOCK_EVENT_TYPE = "主网区块"
 
 
 def _decode_emission_weights(value: str | None) -> list[int] | None:
@@ -297,6 +307,172 @@ def _timestamp(value: Any) -> str:
         return datetime.fromtimestamp(millis / 1000, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     except (TypeError, ValueError, OSError, OverflowError):
         return now_iso()
+
+
+def _parse_iso_epoch(value: Any) -> float | None:
+    """把 now_iso() 生成的 UTC ISO 时间解析成 epoch 秒，失败返回 None。"""
+    if not value:
+        return None
+    try:
+        text = str(value).replace("Z", "+00:00")
+        return datetime.fromisoformat(text).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _format_halt_duration(seconds: float) -> str:
+    seconds = max(0, int(round(seconds)))
+    if seconds < 60:
+        return f"{seconds} 秒"
+    minutes, rest = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes} 分 {rest} 秒" if rest else f"{minutes} 分钟"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} 小时 {minutes} 分" if minutes else f"{hours} 小时"
+
+
+def _mainnet_block_liveness_event(
+    *, network: str, kind: str, height: int, detected_at: str,
+    stall_started_at: str | None, idle_seconds: float | None,
+) -> dict[str, Any]:
+    """构造全网级主网区块停块/恢复事件（遵守规则 40：netuid=0、摘要以「全网」开头）。"""
+    resumed = kind == "resumed"
+    event_name = MAINNET_BLOCK_RESUME_EVENT_NAME if resumed else MAINNET_BLOCK_HALT_EVENT_NAME
+    event_id = hashlib.sha256(
+        f"{network}:mainnet-block-liveness:{kind}:{height}:{stall_started_at or ''}".encode()
+    ).hexdigest()
+    if resumed:
+        summary = (
+            f"全网 主网区块已恢复出块（新高度 {height}，"
+            f"此前停块约 {_format_halt_duration(idle_seconds or 0)}；"
+            "协议级变更，无单一子网编号）"
+        )
+    else:
+        summary = (
+            f"全网 主网区块停止出块（已超过 {MAINNET_BLOCK_STALL_SECONDS} 秒无新块，"
+            f"停在高度 {height}；协议级变更，无单一子网编号）"
+        )
+    return {
+        "event_id": event_id,
+        "network": network,
+        "netuid": 0,
+        "event_type": MAINNET_BLOCK_EVENT_TYPE,
+        "event_name": event_name,
+        "source": "chain",
+        "source_url": "https://polkadot.js.org/apps/"
+                      "?rpc=wss%3A%2F%2Fentrypoint-finney.opentensor.ai%3A443"
+                      f"#/explorer/query/{height}",
+        "event_at": detected_at,
+        "summary": summary,
+        "details": {
+            "field": "chain_getHeader.number",
+            "kind": kind,
+            "height": height,
+            "stall_started_at": stall_started_at,
+            "idle_seconds": round(idle_seconds, 1) if idle_seconds is not None else None,
+            "stall_threshold_seconds": MAINNET_BLOCK_STALL_SECONDS,
+            "detection_method": "head_liveness",
+            "network_wide": True,
+            "priority_level": 2,
+        },
+        "raw_data": {
+            "kind": kind,
+            "height": height,
+            "stall_started_at": stall_started_at,
+        },
+        "block_number": height,
+        "block_hash": None,
+        "event_index": None,
+        "chain_status": "observed",
+        "enrichment_status": "complete",
+        "confidence": "high",
+    }
+
+
+def _mainnet_block_liveness_step(
+    cursor: dict[str, Any] | None,
+    best_height: int,
+    now_ts: float,
+    detected_at: str,
+    *,
+    network: str,
+    enabled: bool = True,
+    stall_seconds: int = MAINNET_BLOCK_STALL_SECONDS,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """主网区块活性状态机（纯函数，便于单测）。
+
+    状态字段：
+      - last_height：上次观察到的最高区块高度
+      - last_advance_at：last_height 最后一次前进的 ISO 时间（跨重启可比较）
+      - halted：当前是否已推送过停块告警且尚未恢复
+      - stall_started_at：本次停块的起点时间（用于恢复摘要与事件幂等）
+
+    约定：
+      - 首次观察只建基线，不推送；开关关闭只更新基线、不推送。
+      - 高度前进：若此前 halted，推一条「恢复出块」重点事件并清除 halted；
+        否则仅推进基线。
+      - 高度不变且超过阈值：若未 halted，推一条「停止出块」告警并置 halted；
+        已 halted 则幂等不重复推。
+      - 高度回退（重组）：只更新基线，不误判停块/恢复。
+    """
+    base = {
+        "enabled": enabled,
+        "last_height": best_height,
+        "last_advance_at": detected_at,
+        "halted": False,
+        "stall_started_at": None,
+    }
+    if cursor is None or not enabled or cursor.get("enabled") != enabled:
+        return base, None
+    last_height = int(cursor.get("last_height") or 0)
+    last_advance_at = cursor.get("last_advance_at")
+    last_advance_ts = _parse_iso_epoch(last_advance_at)
+    halted = bool(cursor.get("halted"))
+    stall_started_at = cursor.get("stall_started_at")
+
+    if best_height > last_height:
+        idle_seconds = None
+        if last_advance_ts is not None:
+            idle_seconds = max(0.0, now_ts - last_advance_ts)
+        event = None
+        if halted:
+            event = _mainnet_block_liveness_event(
+                network=network, kind="resumed", height=best_height,
+                detected_at=detected_at, stall_started_at=stall_started_at,
+                idle_seconds=idle_seconds,
+            )
+        return {
+            "enabled": enabled,
+            "last_height": best_height,
+            "last_advance_at": detected_at,
+            "halted": False,
+            "stall_started_at": None,
+        }, event
+
+    if best_height < last_height:
+        # 链回退/重组，仅同步基线，避免误报停块。
+        return base, None
+
+    # 高度不变：判断是否达到停块阈值。
+    if halted:
+        return cursor, None
+    if last_advance_ts is None:
+        return {**cursor, "last_advance_at": detected_at}, None
+    idle_seconds = max(0.0, now_ts - last_advance_ts)
+    if idle_seconds < stall_seconds:
+        return cursor, None
+    event = _mainnet_block_liveness_event(
+        network=network, kind="halted", height=best_height,
+        detected_at=detected_at, stall_started_at=last_advance_at,
+        idle_seconds=idle_seconds,
+    )
+    return {
+        "enabled": enabled,
+        "last_height": best_height,
+        "last_advance_at": last_advance_at,
+        "halted": True,
+        "stall_started_at": last_advance_at,
+    }, event
 
 
 class ChainCollector:
@@ -877,6 +1053,28 @@ class ChainCollector:
         stored, created = self.store.create_event(event)
         if created:
             self.publish(stored, "discovered")
+
+    def _sync_mainnet_block_liveness(self, best_height: int) -> None:
+        """主网区块活性差分巡检（1.0.49）：停块告警 + 恢复出块重点事件。
+
+        在 poll_once 成功读到 chain_getHeader 后调用，传入最新 best_height。
+        用 wall-clock 时间差判断停滞（跨重启仍成立），阈值远大于正常出块间隔。
+        """
+        settings = self.store.get_cursor(MAINNET_BLOCK_SETTINGS_CURSOR) or {}
+        enabled = bool(settings.get("enabled", True))
+        cursor = self.store.get_cursor(MAINNET_BLOCK_CURSOR)
+        now_ts = time.time()
+        detected_at = now_iso()
+        new_cursor, event = _mainnet_block_liveness_step(
+            cursor, best_height, now_ts, detected_at,
+            network=self.network, enabled=enabled,
+        )
+        if new_cursor != cursor:
+            self.store.set_collector_state(MAINNET_BLOCK_CURSOR, new_cursor)
+        if event is not None:
+            stored, created = self.store.create_event(event)
+            if created:
+                self.publish(stored, "discovered")
 
     def _sync_shorts_state(self, enabled: bool | None, storage_name: str | None,
                            height: int, block_hash: str | None) -> None:
@@ -1924,6 +2122,9 @@ class ChainCollector:
         if not isinstance(best, dict):
             raise RuntimeError("chain_getHeader returned no best header")
         target = _height(best)
+        # 主网区块活性巡检（1.0.49）：仅在成功读到 best header 时评估，
+        # 避免 RPC 自身故障时误报「主网停块」。
+        self._sync_mainnet_block_liveness(target)
         cursor = self.store.get_cursor(f"chain:{self.network}")
         if not cursor:
             anchor_hash = self.hash_at(target)

@@ -43,6 +43,7 @@ def load_simulation_signals(path: Path) -> list[dict[str, Any]]:
             "supports_completion": bool(item.get("supports_completion", False)),
             "simulation_kind": str(item.get("simulation_kind") or "subnet").strip(),
             "netuid_required": bool(item.get("netuid_required", True)),
+            "priority_level": int(item.get("priority_level") or 0),
         })
     return result
 

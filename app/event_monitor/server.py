@@ -25,6 +25,7 @@ from .address_monitor import (
     mask_address as _mask_address,
     project_owner_tags,
 )
+from .chain import MAINNET_BLOCK_CURSOR, MAINNET_BLOCK_SETTINGS_CURSOR, MAINNET_BLOCK_STALL_SECONDS
 from .github import parse_github_repository
 from .storage import Store, now_iso
 from .subnet_exports import build_subnet_archive, build_subnet_document, normalize_format
@@ -293,6 +294,9 @@ class MonitorHandler(SimpleHTTPRequestHandler):
                 self._json({
                     "min_transfer_tao": self.server.context.store.get_global_transfer_threshold(),
                 })
+                return
+            if path == "/api/settings/mainnet-block-monitor":
+                self._json(self._mainnet_block_monitor_settings())
                 return
             if path == "/api/addresses":
                 network = _first(query, "network") or "finney"
@@ -695,6 +699,27 @@ class MonitorHandler(SimpleHTTPRequestHandler):
                 saved = self.server.context.store.set_global_transfer_threshold(threshold)
                 self._json({"min_transfer_tao": saved})
                 return
+            if path == "/api/settings/mainnet-block-monitor":
+                body = self._body()
+                if "enabled" not in body:
+                    raise ValueError("缺少 enabled 字段")
+                enabled = bool(body["enabled"])
+                self.server.context.store.set_collector_state(
+                    MAINNET_BLOCK_SETTINGS_CURSOR, {"enabled": enabled}
+                )
+                # 关闭/重新开启时重置活性基线，避免把关闭期间的历史停块误报成新停块或恢复。
+                self.server.context.store.set_collector_state(
+                    MAINNET_BLOCK_CURSOR,
+                    {
+                        "enabled": enabled,
+                        "last_height": None,
+                        "last_advance_at": None,
+                        "halted": False,
+                        "stall_started_at": None,
+                    },
+                )
+                self._json(self._mainnet_block_monitor_settings())
+                return
             address_match = re.fullmatch(r"/api/addresses/(\d+)", path)
             if address_match:
                 body = self._body()
@@ -860,6 +885,25 @@ class MonitorHandler(SimpleHTTPRequestHandler):
                 for fmt in ("md", "csv", "json", "html")
             },
             "records": records,
+        }
+
+    def _mainnet_block_monitor_settings(self) -> dict[str, Any]:
+        settings = self.server.context.store.get_cursor(MAINNET_BLOCK_SETTINGS_CURSOR) or {}
+        enabled = bool(settings.get("enabled", True))
+        liveness = self.server.context.store.get_cursor(MAINNET_BLOCK_CURSOR) or {}
+        return {
+            "enabled": enabled,
+            "stall_threshold_seconds": MAINNET_BLOCK_STALL_SECONDS,
+            "liveness": {
+                "last_height": liveness.get("last_height"),
+                "last_advance_at": liveness.get("last_advance_at"),
+                "halted": bool(liveness.get("halted")),
+                "stall_started_at": liveness.get("stall_started_at"),
+            },
+            "message": (
+                "主网区块恢复监控已开启：停块时推告警，恢复出块时立即推「· 重点」事件。"
+                if enabled else "主网区块恢复监控已关闭，不再推送停块/恢复事件。"
+            ),
         }
 
     def _github_settings(self) -> dict[str, Any]:
@@ -1058,6 +1102,7 @@ class MonitorHandler(SimpleHTTPRequestHandler):
                 "signal_meaning": signal["description"],
                 "network_wide": network_wide,
                 "payload": body.get("details") or {},
+                **({"priority_level": int(signal["priority_level"])} if signal.get("priority_level") else {}),
             },
             "raw_data": {"simulated": True, "input": body},
             "chain_status": "simulated",

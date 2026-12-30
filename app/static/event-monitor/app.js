@@ -1486,6 +1486,48 @@ async function renderSettingsView() {
     finally { clear.disabled = false; }
   });
   try { await load(); } catch (error) { status.textContent = error.message; }
+
+  // 主网区块恢复监控（1.0.49）：停块告警 + 恢复出块「· 重点」事件。
+  const blockCard = infoElement("section", "settings-card");
+  const blockStatus = infoElement("div", "settings-status", "正在读取主网区块监控状态…");
+  const blockLine = infoElement("label", "archive-toggle check-line");
+  const blockToggle = infoElement("input");
+  blockToggle.type = "checkbox";
+  blockToggle.id = "mainnet-block-monitor-toggle";
+  blockLine.append(blockToggle, document.createTextNode(" 主网区块恢复监控（重点）"));
+  const blockHelp = infoElement(
+    "small", "",
+    "主网因安全问题停块时先推「全网 主网区块停止出块」告警，一旦恢复出块立即推「· 重点」事件；默认开启。",
+  );
+  const renderBlockStatus = (data) => {
+    blockToggle.checked = data.enabled;
+    const live = data.liveness || {};
+    const height = live.last_height != null ? `上次高度 ${live.last_height}` : "等待首次观察";
+    const stateText = live.halted
+      ? `当前检测到停块（起点 ${formatFullTime(live.stall_started_at) || "待核实"}）`
+      : data.enabled ? "当前正常出块" : "监控已关闭";
+    blockStatus.className = `settings-status ${live.halted ? "anonymous" : "ok"}`;
+    blockStatus.textContent = `${data.message} ${height}；${stateText}。`;
+  };
+  blockToggle.addEventListener("change", async () => {
+    blockToggle.disabled = true;
+    try {
+      const data = await request("/event-api/settings/mainnet-block-monitor", {
+        method: "PUT",
+        body: JSON.stringify({ enabled: blockToggle.checked }),
+      });
+      renderBlockStatus(data);
+      showToast(blockToggle.checked ? "主网区块恢复监控已开启" : "主网区块恢复监控已关闭");
+    } catch (error) {
+      blockToggle.checked = !blockToggle.checked;
+      showToast(error.message);
+    } finally { blockToggle.disabled = false; }
+  });
+  blockCard.append(blockStatus, blockLine, blockHelp);
+  el.infoView.append(blockCard);
+  request("/event-api/settings/mainnet-block-monitor")
+    .then(renderBlockStatus)
+    .catch((error) => { blockStatus.textContent = error.message; });
 }
 
 async function renderProfilesView() {

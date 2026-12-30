@@ -492,6 +492,30 @@
       "summary": "SN{netuid} 登记仓库失效，发现疑似迁移仓库 {repo}（待人工确认；模拟）",
       "completed_summary": "",
       "supports_completion": false
+    },
+    {
+      "id": "mainnet_block_halted",
+      "label": "主网区块停止出块",
+      "event_type": "主网区块",
+      "event_name": "Chain.MainnetBlockHalted",
+      "description": "全网级：主网因安全问题或共识原因停止出块，best_height 连续超阈值无新块",
+      "summary": "全网 主网区块停止出块（协议级变更，无单一子网编号；模拟）",
+      "completed_summary": "",
+      "supports_completion": false,
+      "netuid_required": false,
+      "priority_level": 2
+    },
+    {
+      "id": "mainnet_block_resumed",
+      "label": "主网区块恢复出块",
+      "event_type": "主网区块",
+      "event_name": "Chain.MainnetBlockResumed",
+      "description": "全网级重点：主网停块后 best_height 重新增长，确认主网恢复出块",
+      "summary": "全网 主网区块已恢复出块（协议级变更，无单一子网编号；模拟）",
+      "completed_summary": "",
+      "supports_completion": false,
+      "netuid_required": false,
+      "priority_level": 2
     }
   ]
 }
