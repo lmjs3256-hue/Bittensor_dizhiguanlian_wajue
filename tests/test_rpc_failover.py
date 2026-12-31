@@ -146,6 +146,9 @@ class RpcFailoverCoreTests(unittest.TestCase):
 
         reloaded = rpc_failover.RpcFailoverManager()
         self.assertEqual(reloaded.active_url, ARCHIVE)
+        # 1.0.51：服务重启时即使带着默认配置地址启动，也要保持上次手动选定的节点。
+        restarted = rpc_failover.RpcFailoverManager(initial_url=rpc_failover.DEFAULT_RPC_URL)
+        self.assertEqual(restarted.active_url, ARCHIVE)
         self.assertIn("wss://my-node.example:443", reloaded.candidate_urls())
         self.assertFalse(reloaded.enabled)
         self.assertTrue(reloaded.set_enabled(True)["enabled"])
@@ -153,6 +156,12 @@ class RpcFailoverCoreTests(unittest.TestCase):
         reloaded.reset_default()
         self.assertEqual(reloaded.active_url, rpc_failover.DEFAULT_RPC_URL)
         self.assertEqual(reloaded.endpoint_info(ARCHIVE)["kind"], "official")
+
+        # 配置里显式给出非内置节点时，自动登记为自定义候选而不是丢掉。
+        self._settings.unlink(missing_ok=True)
+        custom_restart = rpc_failover.RpcFailoverManager(initial_url="wss://env-node.example:443")
+        self.assertEqual(custom_restart.active_url, "wss://env-node.example:443")
+        self.assertIn("wss://env-node.example:443", custom_restart.candidate_urls())
 
         with self.assertRaises(ValueError):
             reloaded.add_custom_url("ftp://invalid")

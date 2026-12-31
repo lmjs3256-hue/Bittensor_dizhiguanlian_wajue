@@ -73,6 +73,7 @@ const UI_KEYS = {
   addressBookPageSize: "subnetPulse.addressBookPageSize",
   floatingMode: "subnetPulse.floatingMode.v2",
   inlineBounds: "subnetPulse.inlineFloatingBounds",
+  floatingWindowBounds: "subnetPulse.floatingWindowBounds",
 };
 const FONT_MIN = 11;
 const FONT_MAX = 18;
@@ -1536,13 +1537,14 @@ async function renderSettingsView() {
   rpcLine.append(rpcToggle, document.createTextNode(" 主网 RPC 节点自动切换"));
   const rpcHelp = infoElement(
     "small", "",
-    "官方候选顺序：Finney 主入口 → 主网 Archive → 主网 Lite。连续失败自动切到下一个可用节点，恢复后不自动回切；节点切换会在事件流推送「· 重点」事件。Lite 节点仅保留近期状态，历史查询可能受限。",
+    "官方候选顺序：Finney 主入口 → 主网 Archive → 主网 Lite。连续失败自动切到下一个可用节点，恢复后不自动回切；关闭自动切换后按手动所选节点固定使用。手动选择会保存，重启后保持上次所选节点；节点切换会在事件流推送「· 重点」事件。Lite 节点仅保留近期状态，历史查询可能受限。",
   );
   const rpcSelect = infoElement("select");
   rpcSelect.id = "rpc-endpoint-select";
   rpcSelect.className = "rpc-endpoint-select";
+  rpcSelect.title = "手动选择要使用的主网 RPC 节点";
   const rpcActions = infoElement("div", "settings-actions");
-  const rpcSwitch = infoElement("button", "button primary", "立即切换");
+  const rpcSwitch = infoElement("button", "button primary", "切换到此节点");
   rpcSwitch.type = "button";
   rpcSwitch.id = "rpc-endpoint-switch";
   const rpcDefault = infoElement("button", "button ghost", "恢复默认节点");
@@ -1590,6 +1592,15 @@ async function renderSettingsView() {
       const main = infoElement("div", "", `${item.active ? "● " : ""}${item.label}${item.custom ? "（自定义）" : ""} · ${item.reachable ? `可达，高度 ${item.height ?? "待核实"}` : `不可达：${item.error || "未知原因"}`}`);
       const meta = infoElement("div", "rpc-endpoint-meta", item.url);
       row.append(main, meta);
+      if (item.active) {
+        row.append(infoElement("span", "rpc-endpoint-active", "当前使用"));
+      } else {
+        const use = infoElement("button", "button ghost", "切换到此节点");
+        use.type = "button";
+        use.dataset.rpcUrl = item.url;
+        use.addEventListener("click", () => updateRpc({ url: item.url }, `已手动切换到 ${item.label}`));
+        row.append(use);
+      }
       if (item.custom) {
         const remove = infoElement("button", "button ghost", "移除");
         remove.type = "button";
@@ -1610,7 +1621,14 @@ async function renderSettingsView() {
         body: JSON.stringify(payload),
       });
       renderRpcStatus(data);
-      showToast(okMessage);
+      const switchInfo = data.switch;
+      if (payload.url && switchInfo && switchInfo.changed === false) {
+        showToast("当前已是该节点，无需重复切换");
+      } else if (switchInfo?.callback_error) {
+        showToast(`${okMessage}（事件推送失败：${switchInfo.callback_error}）`);
+      } else {
+        showToast(okMessage);
+      }
     } catch (error) {
       showToast(error.message);
     } finally {
@@ -2198,6 +2216,99 @@ async function loadSimulationSignals() {
   }
 }
 
+function floatingScreenArea() {
+  const screenObj = window.screen || {};
+  const availWidth = Math.max(320, Number(screenObj.availWidth) || Number(window.innerWidth) || 1280);
+  const availHeight = Math.max(300, Number(screenObj.availHeight) || Number(window.innerHeight) || 800);
+  const left = Number.isFinite(Number(screenObj.availLeft)) ? Number(screenObj.availLeft) : 0;
+  const top = Number.isFinite(Number(screenObj.availTop)) ? Number(screenObj.availTop) : 0;
+  return { left, top, width: availWidth, height: availHeight };
+}
+
+function readFloatingWindowBounds() {
+  try {
+    const value = JSON.parse(localStorage.getItem(UI_KEYS.floatingWindowBounds) || "null");
+    if (!value || typeof value !== "object") return null;
+    const bounds = {
+      x: Number(value.x), y: Number(value.y),
+      width: Number(value.width), height: Number(value.height),
+    };
+    if (!["x", "y", "width", "height"].every((key) => Number.isFinite(bounds[key]))) return null;
+    if (bounds.width < 200 || bounds.height < 150 || bounds.width > 4000 || bounds.height > 3000) return null;
+    if (Math.abs(bounds.x) > 20000 || Math.abs(bounds.y) > 20000) return null;
+    return bounds;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeFloatingWindowBounds(bounds) {
+  const area = floatingScreenArea();
+  const minWidth = Math.min(360, area.width);
+  const minHeight = Math.min(300, area.height);
+  return {
+    x: Math.round(bounds.x),
+    y: Math.round(bounds.y),
+    width: Math.round(Math.max(minWidth, bounds.width)),
+    height: Math.round(Math.max(minHeight, bounds.height)),
+  };
+}
+
+function defaultFloatingWindowBounds() {
+  const area = floatingScreenArea();
+  const width = Math.min(520, Math.max(380, Math.round(area.width * 0.32)));
+  const height = Math.min(660, Math.max(420, Math.round(area.height * 0.58)));
+  return normalizeFloatingWindowBounds({
+    x: area.left + Math.max(0, area.width - width - 24),
+    y: area.top + 24,
+    width,
+    height,
+  });
+}
+
+function resolveFloatingWindowBounds() {
+  const saved = readFloatingWindowBounds();
+  return saved ? normalizeFloatingWindowBounds(saved) : defaultFloatingWindowBounds();
+}
+
+function saveFloatingWindowBounds(bounds) {
+  const normalized = normalizeFloatingWindowBounds(bounds);
+  try {
+    localStorage.setItem(UI_KEYS.floatingWindowBounds, JSON.stringify(normalized));
+  } catch {
+    // Geometry persistence is optional.
+  }
+  return normalized;
+}
+
+function trackFloatingWindowGeometry(target) {
+  if (!target) return () => {};
+  let last = "";
+  const capture = () => {
+    if (target.closed) return;
+    const width = Number(target.outerWidth) || Number(target.innerWidth);
+    const height = Number(target.outerHeight) || Number(target.innerHeight);
+    const x = Number(target.screenX);
+    const y = Number(target.screenY);
+    if (![x, y, width, height].every(Number.isFinite) || width < 100 || height < 100) return;
+    const bounds = {
+      x: Math.round(x), y: Math.round(y),
+      width: Math.round(width), height: Math.round(height),
+    };
+    const json = JSON.stringify(bounds);
+    if (json === last) return;
+    last = json;
+    saveFloatingWindowBounds(bounds);
+  };
+  const timer = setInterval(capture, 500);
+  try { target.addEventListener("resize", capture); } catch {}
+  try {
+    target.addEventListener("pagehide", () => { capture(); clearInterval(timer); }, { once: true });
+  } catch {}
+  setTimeout(capture, 300);
+  return () => clearInterval(timer);
+}
+
 function readInlineFloatingBounds() {
   try {
     const value = JSON.parse(localStorage.getItem(UI_KEYS.inlineBounds) || "null");
@@ -2244,24 +2355,25 @@ function showInlineFloating() {
   requestAnimationFrame(restoreInlineFloatingBounds);
 }
 
-function openIndependentFloatingWindow(width, height) {
+function openIndependentFloatingWindow(bounds) {
+  const size = bounds || resolveFloatingWindowBounds();
   const popup = window.open(
     eventRoute("/floating?mode=window"),
     "subnetPulseFloating",
-    `popup=yes,width=${width},height=${height},resizable=yes,scrollbars=no`,
+    `popup=yes,width=${size.width},height=${size.height},left=${size.x},top=${size.y},resizable=yes,scrollbars=no`,
   );
   if (!popup) {
     showToast("浏览器阻止了浮窗，请允许本站弹出窗口");
     return false;
   }
   popup.focus();
-  showToast("独立窗口已开启；窗口层级由操作系统管理");
+  showToast("独立窗口已开启；会记住上次在桌面的位置和大小");
   return true;
 }
 
 async function openFloatingMonitor(mode = "pip") {
-  const width = Math.min(520, Math.max(380, Math.round(window.screen.availWidth * 0.32)));
-  const height = Math.min(660, Math.max(420, Math.round(window.screen.availHeight * 0.58)));
+  const savedBounds = readFloatingWindowBounds();
+  const bounds = savedBounds ? normalizeFloatingWindowBounds(savedBounds) : defaultFloatingWindowBounds();
   const selectedMode = ["inline", "window", "pip"].includes(mode) ? mode : "pip";
   try {
     localStorage.setItem(UI_KEYS.floatingMode, selectedMode);
@@ -2277,7 +2389,10 @@ async function openFloatingMonitor(mode = "pip") {
 
   if (selectedMode === "pip" && window.documentPictureInPicture?.requestWindow) {
     try {
-      const floating = await window.documentPictureInPicture.requestWindow({ width, height });
+      const floating = await window.documentPictureInPicture.requestWindow({
+        width: bounds.width,
+        height: bounds.height,
+      });
       floating.document.title = "Wallet Link 事件监控 浮窗监听";
       floating.document.documentElement.style.cssText = "margin:0;background:#080b0f;";
       floating.document.body.style.cssText = "margin:0;overflow:hidden;background:#080b0f;";
@@ -2286,7 +2401,8 @@ async function openFloatingMonitor(mode = "pip") {
       frame.title = "Wallet Link 事件监控 浮窗监听";
       frame.style.cssText = "display:block;width:100vw;height:100vh;border:0;";
       floating.document.body.append(frame);
-      showToast("系统置顶浮窗已开启；可拖动并调整窗口大小");
+      trackFloatingWindowGeometry(floating);
+      showToast("系统置顶浮窗已开启；可拖动并调整窗口大小，会记住上次大小");
       return;
     } catch (error) {
       showToast(`画中画浮窗不可用，改用独立窗口：${error.message}`);
@@ -2294,7 +2410,7 @@ async function openFloatingMonitor(mode = "pip") {
   } else if (selectedMode === "pip") {
     showToast("当前浏览器不支持画中画，已改用独立窗口");
   }
-  openIndependentFloatingWindow(width, height);
+  openIndependentFloatingWindow(bounds);
 }
 
 function openFloatingSettings() {

@@ -5,6 +5,10 @@ const UI_KEYS = {
   eventFontSize: "subnetPulse.eventFontSize",
   floatingCompact: "subnetPulse.floatingCompact",
 };
+// 独立窗口的桌面位置与大小：与主页面 UI_KEYS.floatingWindowBounds 共用同一个键。
+const FLOATING_WINDOW_BOUNDS_KEY = "subnetPulse.floatingWindowBounds";
+const FLOATING_MODE = new URLSearchParams(location.search).get("mode") || "";
+let lastFloatingBoundsJson = "";
 const FONT_MIN = 11;
 const FONT_MAX = 18;
 const list = document.querySelector("#events");
@@ -502,6 +506,32 @@ function applyCompact(value, options = {}) {
   }
 }
 
+function persistFloatingWindowBounds() {
+  if (FLOATING_MODE !== "window") return;
+  const width = Number(window.outerWidth) || Number(window.innerWidth);
+  const height = Number(window.outerHeight) || Number(window.innerHeight);
+  const x = Number(window.screenX);
+  const y = Number(window.screenY);
+  if (![x, y, width, height].every(Number.isFinite) || width < 100 || height < 100) return;
+  const bounds = { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) };
+  const json = JSON.stringify(bounds);
+  if (json === lastFloatingBoundsJson) return;
+  lastFloatingBoundsJson = json;
+  try { localStorage.setItem(FLOATING_WINDOW_BOUNDS_KEY, json); } catch {}
+}
+
+function initFloatingWindowBoundsTracking() {
+  if (FLOATING_MODE !== "window") return;
+  setTimeout(persistFloatingWindowBounds, 250);
+  setInterval(persistFloatingWindowBounds, 500);
+  window.addEventListener("resize", persistFloatingWindowBounds);
+  window.addEventListener("pagehide", persistFloatingWindowBounds);
+  window.addEventListener("beforeunload", persistFloatingWindowBounds);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) persistFloatingWindowBounds();
+  });
+}
+
 list.addEventListener("click", async (clickEvent) => {
   const copyButton = clickEvent.target.closest?.("[data-copy-event-id]");
   if (copyButton) {
@@ -544,6 +574,7 @@ window.addEventListener("storage", (event) => {
 
 applyCompact(readCompact(), { persist: false });
 applyFont(readFont(), { persist: false, broadcast: false });
+initFloatingWindowBoundsTracking();
 panelCleared = readPanelCleared();
 updatePanelButtons(panelCleared);
 if (panelCleared) applyPanelCleared(true, { reload: false });

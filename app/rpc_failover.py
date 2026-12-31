@@ -121,11 +121,26 @@ class RpcFailoverManager:
             u for u in self._clean_custom_list(saved.get("custom_urls"))
         ]
 
+        # 1.0.51：上次保存的当前节点（无论手动切换还是故障切换）优先于默认配置，
+        # 重启服务后保持用户手动选定的节点；只有保存值失效时才回退到配置默认值。
         saved_active = str(saved.get("active_url") or "").strip()
-        if initial_url:
-            self._active_url = normalize_rpc_url(initial_url)
-        elif saved_active and self.is_candidate(saved_active):
-            self._active_url = saved_active
+        saved_candidate = ""
+        if saved_active:
+            try:
+                saved_candidate = normalize_rpc_url(saved_active)
+            except ValueError:
+                saved_candidate = ""
+        if saved_candidate and self.is_candidate(saved_candidate):
+            self._active_url = saved_candidate
+        elif initial_url:
+            normalized_initial = normalize_rpc_url(initial_url)
+            if (
+                normalized_initial not in {item["url"] for item in OFFICIAL_RPC_ENDPOINTS}
+                and normalized_initial not in self.custom_urls
+                and len(self.custom_urls) < MAX_CUSTOM_ENDPOINTS
+            ):
+                self.custom_urls.append(normalized_initial)
+            self._active_url = normalized_initial
         else:
             self._active_url = DEFAULT_RPC_URL
 
@@ -421,9 +436,9 @@ class RpcFailoverManager:
                 "endpoints": endpoints,
                 "message": (
                     f"当前使用 {active_info['label']}；节点连续失败 {self.fail_threshold} 次后自动切到下一个可用候选，"
-                    "恢复后不自动回切，可在下方手动切回默认节点。"
+                    "恢复后不自动回切。可在下方手动选择节点，手动选择会保存并在重启后保持。"
                     if self.enabled
-                    else "自动切换已关闭，当前仍使用固定主网节点；可手动切换。"
+                    else "自动切换已关闭，当前节点固定为上方所选节点；可在下方手动切换，选择会保存并在重启后保持。"
                 ),
             }
 

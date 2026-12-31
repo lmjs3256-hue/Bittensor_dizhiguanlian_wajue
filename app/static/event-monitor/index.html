@@ -19,7 +19,7 @@
   </script>
   <title>Wallet Link · Bittensor 事件监控</title>
   <link rel="icon" href="/static/event-monitor/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/event-monitor/styles.css?v=1.0.50">
+  <link rel="stylesheet" href="/static/event-monitor/styles.css?v=1.0.51">
 </head>
 <body>
   <nav class="embedded-nav" aria-label="事件监控内部导航">
@@ -232,13 +232,13 @@
         <div><p class="eyebrow">FLOATING MONITOR</p><h2>浮窗监听设置</h2></div>
         <button type="button" class="icon-button" id="floating-close" aria-label="关闭">×</button>
       </div>
-      <p class="dialog-copy">默认使用浏览器画中画实现跨网页悬浮。若浏览器不支持画中画，会自动改用独立窗口；标准网页无法注入其他网站的页面层。</p>
+      <p class="dialog-copy">默认使用浏览器画中画实现跨网页悬浮。若浏览器不支持画中画，会自动改用独立窗口；浮窗会记住上次的窗口大小，独立窗口还会记住在桌面上的摆放位置，关闭或重启后再次打开直接沿用。标准网页无法注入其他网站的页面层。</p>
       <div class="floating-settings-grid">
         <fieldset class="floating-mode-grid">
           <legend>显示方式</legend>
-          <label><input type="radio" name="floating_mode" value="pip" checked><span><strong>跨页悬浮 · 推荐</strong><small>浏览器画中画，可移到其他网页上方观看，置顶能力取决于浏览器</small></span></label>
-          <label><input type="radio" name="floating_mode" value="window"><span><strong>独立窗口</strong><small>可移动和调整大小，窗口层级由操作系统管理</small></span></label>
-          <label><input type="radio" name="floating_mode" value="inline"><span><strong>嵌入本页</strong><small>只在当前 Wallet Link 事件监控 页面内显示，不能覆盖其他网站</small></span></label>
+          <label><input type="radio" name="floating_mode" value="pip" checked><span><strong>跨页悬浮 · 推荐</strong><small>浏览器画中画，可移到其他网页上方观看；记住上次窗口大小，窗口位置由浏览器管理</small></span></label>
+          <label><input type="radio" name="floating_mode" value="window"><span><strong>独立窗口</strong><small>可移动和调整大小，并记住上次在桌面的位置与窗口大小；窗口层级由操作系统管理</small></span></label>
+          <label><input type="radio" name="floating_mode" value="inline"><span><strong>嵌入本页</strong><small>只在当前 Wallet Link 事件监控 页面内显示，不能覆盖其他网站；同样记住上次位置与大小</small></span></label>
         </fieldset>
         <label class="event-font-control">最新事件字号
           <span class="font-range-line">
@@ -346,6 +346,6 @@
   </dialog>
 
   <div class="toast" id="toast" role="status"></div>
-  <script src="/static/event-monitor/app.js?v=1.0.50" defer></script>
+  <script src="/static/event-monitor/app.js?v=1.0.51" defer></script>
 </body>
 </html>
