@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any
@@ -36,6 +37,7 @@ from .event_monitor.address_monitor import address_event_record, derived_stake_t
 from .db import Database, install_seed_books
 from .inputs import InputError
 from .jobs import RelationJobManager
+from .rpc_failover import configure_failover_manager, get_failover_manager
 from .relation_config import DEFAULT_RELATION_DEPTH, MAX_RELATION_DEPTH
 from .validation import is_valid_ss58
 from .service import LinkService, SUBNET_OWNER_SOURCE, ScanBusyError
@@ -60,7 +62,41 @@ from .watch import SWEEP_TICK_SECONDS, WatchService
 
 
 ROOT = Path(__file__).resolve().parent
+
+
+def _on_shared_chain_failure(url: str, reason: str) -> None:
+    """共享网关传输故障入口：只累计失败，切换由故障管理器统一决策。"""
+
+    get_failover_manager().record_failure(url, reason)
+
+
+def _apply_rpc_switch(decision: dict[str, Any]) -> None:
+    """把已落盘的 RPC 切换同步到共享网关、事件采集、主服务与事件流。"""
+
+    target = str(decision["to"])
+    try:
+        # 以共享网关当前真实 URL 取句柄，避免启动顺序差异导致 URL 校验失败。
+        current_url = shared_chain_stats().get("url") or CONFIG.rpc_url
+        gateway = get_shared_chain(current_url)
+        gateway.switch_url(target, reason=str(decision.get("reason") or "rpc failover"))
+    except Exception as exc:  # noqa: BLE001 - 让管理器记录回调错误
+        print(f"[rpc-failover] 共享主链切换失败：{exc}", file=sys.stderr)
+        raise
+    object.__setattr__(CONFIG, "rpc_url", target)
+    SERVICE.set_rpc_url(target)
+    EVENT_MONITOR.set_chain_rpc(target)
+    EVENT_MONITOR.publish_rpc_switch_event(decision)
+    print(
+        f"[rpc-failover] {decision.get('from_label', decision['from'])} → "
+        f"{decision.get('to_label', target)}（{decision.get('reason', '')}）",
+        file=sys.stderr,
+    )
+
+
 CONFIG = settings()
+# 1.0.50：启动时读回上次保存的当前节点，后续故障切换在唯一的共享网关上原地执行。
+FAILOVER = configure_failover_manager(CONFIG.rpc_url, on_switch=_apply_rpc_switch)
+CONFIG = replace(CONFIG, rpc_url=FAILOVER.active_url)
 DATABASE = Database(database_path())
 EVENT_MONITOR_ENABLED = True
 EVENT_MONITOR_STATIC = ROOT / "static" / "event-monitor"
@@ -97,6 +133,8 @@ _SUBNET_LIFECYCLE_WATCH_STATE: dict[int, bool] = {}
 # 与 watch.py 的 SWEEP_TICK_SECONDS 同源：前端「距下一轮」倒计时依赖这个值，
 # 两处写死同一个数字迟早会漂移。
 WATCH_TICK_SECONDS = SWEEP_TICK_SECONDS
+# 主网 RPC 健康巡检间隔：30 秒探测一次当前节点，连续失败触发自动切换（1.0.50）。
+RPC_FAILOVER_CHECK_SECONDS = 30
 # 本地索引定期自动扫描：不消耗 Taostats 额度，走链上 RPC。
 #
 # 以前的配置是「每 300 秒扫 16 块」，而 Bittensor 每 300 秒新增长约 25 块
@@ -405,11 +443,28 @@ async def _subnet_owner_scheduler() -> None:
         await asyncio.sleep(SUBNET_OWNER_SYNC_CHECK_SECONDS)
 
 
+async def _rpc_failover_scheduler() -> None:
+    """每 30 秒探测当前 RPC 节点，连续失败达到阈值时自动切到下一个候选。"""
+
+    while True:
+        await asyncio.sleep(RPC_FAILOVER_CHECK_SECONDS)
+        try:
+            result = await asyncio.to_thread(FAILOVER.check_health)
+            decision = result.get("switch") or {}
+            if decision.get("changed"):
+                print(
+                    f"[rpc-failover] 已自动切换节点：{decision.get('from')} → {decision['to']}",
+                    file=sys.stderr,
+                )
+        except Exception as exc:  # noqa: BLE001 - 巡检异常不能打断服务
+            print(f"[rpc-failover] 健康巡检异常：{exc}", file=sys.stderr)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global BUILTIN_STARTUP_RESULT, _EVENT_PROXY_CLIENT
     DATABASE.initialize()
-    configure_shared_chain(CONFIG.rpc_url)
+    configure_shared_chain(CONFIG.rpc_url, on_failure=_on_shared_chain_failure)
     # 外发包自带的预置地址库（app/seed_books/*.txt，文件名即标签组名）：
     # 第一次启动时装进已知地址库，装过就记在 seed_books 表里不再重复导入。
     try:
@@ -492,6 +547,7 @@ async def lifespan(_app: FastAPI):
     local_scan = (
         asyncio.create_task(_local_scan_scheduler()) if LOCAL_AUTO_SCAN_ENABLED else None
     )
+    rpc_failover = asyncio.create_task(_rpc_failover_scheduler())
     try:
         yield
     finally:
@@ -503,7 +559,8 @@ async def lifespan(_app: FastAPI):
         watch_loop.cancel()
         if local_scan is not None:
             local_scan.cancel()
-        for task in (scheduler, exchange_sync, subnet_owner_sync, watch_loop, local_scan):
+        rpc_failover.cancel()
+        for task in (scheduler, exchange_sync, subnet_owner_sync, watch_loop, local_scan, rpc_failover):
             if task is None:
                 continue
             try:
@@ -1530,6 +1587,11 @@ def health(svc: Annotated[LinkService, Depends(service)]):
             "error": EVENT_MONITOR.error,
         },
         "shared_chain": shared_chain_stats(),
+        "rpc_failover": {
+            "enabled": FAILOVER.enabled,
+            "active_url": FAILOVER.active_url,
+            "endpoints": FAILOVER.candidate_urls(),
+        },
         "default_subnet_watch": DEFAULT_SUBNET_WATCH_RESULT,
         "event_watch_auto_sync": EVENT_WATCH_AUTO_SYNC_RESULT,
         "event_watch_reconcile": EVENT_WATCH_RECONCILE_RESULT,

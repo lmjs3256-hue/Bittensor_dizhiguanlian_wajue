@@ -15,6 +15,25 @@ PRIORITY_NORMAL = 100
 DEFAULT_EVENT_TIMEOUT_SECONDS = 30.0
 DEFAULT_NORMAL_TIMEOUT_SECONDS = 120.0
 
+_TRANSPORT_ERROR_MARKERS = (
+    "timeout", "timed out", "connection", "closed", "reset", "refused",
+    "502", "503", "504", "bad gateway", "tunnel", "websocket", "wsconnect",
+    "ssl", "eof", "broken pipe", "network", "unreachable",
+    "server disconnected", "temporary failure", "disconnect",
+)
+
+
+def is_transport_error(exc: BaseException) -> bool:
+    """只把连接/传输类故障计入 RPC 切换，避免业务错误误触发切节点。"""
+
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    message = str(exc).casefold()
+    return any(marker in message for marker in _TRANSPORT_ERROR_MARKERS)
+
+
+_is_transport_error = is_transport_error
+
 
 @dataclass(order=True)
 class _WorkItem:
@@ -38,9 +57,11 @@ class SharedChainGateway:
         url: str,
         *,
         client_factory: Callable[[], Any] | None = None,
+        on_failure: Callable[[str, str], None] | None = None,
     ) -> None:
         self.url = url
         self._client_factory = client_factory
+        self._on_failure = on_failure
         self._client: Any = None
         self._initialized = False
         self._closed = False
@@ -54,6 +75,7 @@ class SharedChainGateway:
             "errors": 0,
             "timeouts": 0,
             "resets": 0,
+            "switches": 0,
         }
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(
@@ -114,6 +136,8 @@ class SharedChainGateway:
                     self._counters["errors"] += 1
                 if not item.future.done():
                     item.future.set_exception(exc)
+                if _is_transport_error(exc):
+                    self._notify_failure(f"{type(exc).__name__}: {exc}")
             finally:
                 if self._current_item is item:
                     self._current_item = None
@@ -171,6 +195,7 @@ class SharedChainGateway:
                 self._counters["timeouts"] += 1
             future.cancel()
             self.reset(reason=f"operation timeout after {effective_timeout:g}s")
+            self._notify_failure(f"operation timeout after {effective_timeout:g}s")
             raise TimeoutError(
                 f"shared chain operation timed out after {effective_timeout:g}s"
             ) from exc
@@ -197,6 +222,7 @@ class SharedChainGateway:
                 self.reset,
                 reason=f"operation timeout after {effective_timeout:g}s",
             )
+            self._notify_failure(f"operation timeout after {effective_timeout:g}s")
             raise TimeoutError(
                 f"shared chain operation timed out after {effective_timeout:g}s"
             ) from exc
@@ -336,57 +362,92 @@ class SharedChainGateway:
             timeout=timeout,
         )
 
+    def _notify_failure(self, reason: str) -> None:
+        """把传输类故障交给 RPC 故障切换模块；异步执行避免在工作线程内重建自己。"""
+
+        callback = self._on_failure
+        if callback is None:
+            return
+        url = self.url
+        try:
+            threading.Thread(
+                target=callback,
+                args=(url, reason),
+                daemon=True,
+                name="shared-chain-failure",
+            ).start()
+        except Exception:  # noqa: BLE001 - 通知失败不能影响当前请求
+            pass
+
+    def _restart_locked(self, reason: str, *, new_url: str | None = None, timeout: float = 15.0) -> dict[str, Any]:
+        """取消旧 client 与挂起任务并重建 worker；调用方须持有 ``_reset_lock``。"""
+
+        if new_url is not None:
+            self.url = new_url
+
+        async def restart() -> None:
+            worker = self._worker_task
+            if worker is not None:
+                worker.cancel()
+                try:
+                    await worker
+                except asyncio.CancelledError:
+                    pass
+
+            current = self._current_item
+            if current is not None and not current.future.done():
+                current.future.set_exception(RuntimeError(f"shared chain reset: {reason}"))
+            self._current_item = None
+
+            queue = self._queue
+            if queue is not None:
+                while not queue.empty():
+                    item = queue.get_nowait()
+                    if not item.future.done():
+                        item.future.set_exception(
+                            RuntimeError(f"shared chain reset: {reason}")
+                        )
+
+            client = self._client
+            self._client = None
+            self._initialized = False
+            if client is not None:
+                try:
+                    await asyncio.wait_for(client.close(), timeout=5.0)
+                except Exception:
+                    pass
+
+            self._queue = asyncio.PriorityQueue()
+            self._worker_task = self._loop.create_task(self._worker())
+
+        if not self._loop.is_running():
+            return self.stats()
+        future = asyncio.run_coroutine_threadsafe(restart(), self._loop)
+        try:
+            future.result(timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"shared chain reset failed: {exc}") from exc
+        with self._lock:
+            self._counters["resets"] += 1
+            if new_url is not None:
+                self._counters["switches"] += 1
+        return self.stats()
+
     def reset(self, *, reason: str = "manual reset", timeout: float = 15.0) -> dict[str, Any]:
         """Cancel the active client, fail pending work, and create a fresh connection."""
 
         if self._closed:
             return self.stats()
         with self._reset_lock:
-            async def restart() -> None:
-                worker = self._worker_task
-                if worker is not None:
-                    worker.cancel()
-                    try:
-                        await worker
-                    except asyncio.CancelledError:
-                        pass
+            return self._restart_locked(reason, timeout=timeout)
 
-                current = self._current_item
-                if current is not None and not current.future.done():
-                    current.future.set_exception(RuntimeError(f"shared chain reset: {reason}"))
-                self._current_item = None
+    def switch_url(self, url: str, *, reason: str = "rpc failover", timeout: float = 15.0) -> dict[str, Any]:
+        """Atomically move the single shared connection to another RPC endpoint."""
 
-                queue = self._queue
-                if queue is not None:
-                    while not queue.empty():
-                        item = queue.get_nowait()
-                        if not item.future.done():
-                            item.future.set_exception(
-                                RuntimeError(f"shared chain reset: {reason}")
-                            )
-
-                client = self._client
-                self._client = None
-                self._initialized = False
-                if client is not None:
-                    try:
-                        await asyncio.wait_for(client.close(), timeout=5.0)
-                    except Exception:
-                        pass
-
-                self._queue = asyncio.PriorityQueue()
-                self._worker_task = self._loop.create_task(self._worker())
-
-            if not self._loop.is_running():
-                return self.stats()
-            future = asyncio.run_coroutine_threadsafe(restart(), self._loop)
-            try:
-                future.result(timeout=timeout)
-            except Exception as exc:  # noqa: BLE001
-                raise RuntimeError(f"shared chain reset failed: {exc}") from exc
-            with self._lock:
-                self._counters["resets"] += 1
-        return self.stats()
+        if self._closed:
+            return self.stats()
+        with self._reset_lock:
+            return self._restart_locked(reason, new_url=url, timeout=timeout)
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
@@ -450,16 +511,24 @@ class SharedChainGateway:
 
 _shared_gateway: SharedChainGateway | None = None
 _shared_lock = threading.Lock()
+_failure_callback: Callable[[str, str], None] | None = None
 
 
-def configure_shared_chain(url: str) -> SharedChainGateway:
-    global _shared_gateway
+def configure_shared_chain(
+    url: str,
+    *,
+    on_failure: Callable[[str, str], None] | None = None,
+) -> SharedChainGateway:
+    global _shared_gateway, _failure_callback
     with _shared_lock:
+        if on_failure is not None:
+            _failure_callback = on_failure
         if _shared_gateway is not None and _shared_gateway.url == url and _shared_gateway.stats()["running"]:
+            _shared_gateway._on_failure = _failure_callback
             return _shared_gateway
         if _shared_gateway is not None:
             _shared_gateway.close()
-        _shared_gateway = SharedChainGateway(url)
+        _shared_gateway = SharedChainGateway(url, on_failure=_failure_callback)
         return _shared_gateway
 
 
@@ -467,7 +536,7 @@ def get_shared_chain(url: str) -> SharedChainGateway:
     global _shared_gateway
     with _shared_lock:
         if _shared_gateway is None or not _shared_gateway.stats()["running"]:
-            _shared_gateway = SharedChainGateway(url)
+            _shared_gateway = SharedChainGateway(url, on_failure=_failure_callback)
         elif _shared_gateway.url != url:
             raise RuntimeError(
                 f"共享主链连接已配置为 {_shared_gateway.url}，不能再连接 {url}"

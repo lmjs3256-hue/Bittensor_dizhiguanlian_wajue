@@ -527,6 +527,12 @@ h1 { margin: 0; max-width: 980px; font-size: clamp(32px, 3.6vw, 48px); line-heig
 .settings-token-field input { height: 42px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); color: var(--text); padding: 0 12px; font: 11px var(--mono); }
 .settings-form > small { color: var(--faint); font-size: 10px; line-height: 1.55; }
 .settings-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 5px; }
+.rpc-endpoint-list { display: grid; gap: 6px; max-width: 760px; margin-top: 12px; }
+.rpc-endpoint-row { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; justify-content: space-between; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; font-size: 10px; line-height: 1.5; }
+.rpc-endpoint-row.active { border-color: var(--event-green); }
+.rpc-endpoint-row .rpc-endpoint-meta { color: var(--faint); word-break: break-all; }
+.rpc-endpoint-select { height: 38px; max-width: 100%; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); padding: 0 10px; font: 11px var(--mono); }
+.rpc-endpoint-select option { background: var(--panel); color: var(--text); }
 .github-progress-list { display: grid; gap: 7px; margin: 0; padding: 0; list-style: none; }
 .github-progress-list li { position: relative; padding: 9px 11px 9px 27px; border: 1px solid rgba(9,111,100,.13); border-radius: 8px; color: #25313e; background: rgba(9,111,100,.04); font-size: 11px; line-height: 1.65; }
 .github-progress-list li::before { content: ""; position: absolute; left: 11px; top: 16px; width: 5px; height: 5px; border-radius: 50%; background: var(--mint); box-shadow: 0 0 8px rgba(9,111,100,.28); }

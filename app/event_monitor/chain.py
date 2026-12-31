@@ -27,6 +27,8 @@ from .github import parse_github_repository
 from .rules import event_fields, get_rule
 from .storage import Store, now_iso
 from .substrate_adapter import AsyncSubstrateAdapter
+from ..rpc_failover import get_failover_manager
+from ..shared_chain import is_transport_error
 
 LOG = logging.getLogger(__name__)
 EVENT_PARSER_STATE = "chain:dict-event-parser:v2"
@@ -79,6 +81,9 @@ MAINNET_BLOCK_STALL_SECONDS = 90
 MAINNET_BLOCK_HALT_EVENT_NAME = "Chain.MainnetBlockHalted"
 MAINNET_BLOCK_RESUME_EVENT_NAME = "Chain.MainnetBlockResumed"
 MAINNET_BLOCK_EVENT_TYPE = "主网区块"
+# 主网 RPC 节点自动切换（1.0.50）：全网级重点事件，与停块/恢复事件同规格。
+RPC_SWITCH_EVENT_NAME = "Chain.RpcEndpointSwitched"
+RPC_SWITCH_EVENT_TYPE = "RPC节点"
 
 
 def _decode_emission_weights(value: str | None) -> list[int] | None:
@@ -389,6 +394,65 @@ def _mainnet_block_liveness_event(
     }
 
 
+def rpc_switch_event(
+    decision: dict[str, Any],
+    *,
+    network: str,
+    detected_at: str | None = None,
+) -> dict[str, Any]:
+    """构造全网级 RPC 节点切换重点事件（遵守规则 40：netuid=0、摘要以「全网」开头）。"""
+
+    from_url = str(decision.get("from") or "")
+    to_url = str(decision.get("to") or "")
+    from_label = str(decision.get("from_label") or from_url or "待核实")
+    to_label = str(decision.get("to_label") or to_url or "待核实")
+    reason = str(decision.get("reason") or "主网连接异常").strip()[:160]
+    mode = "手动切换" if decision.get("manual") else "自动切换"
+    detected_at = detected_at or now_iso()
+    event_id = hashlib.sha256(
+        f"{network}:rpc-endpoint-switched:{from_url}:{to_url}:{time.time_ns()}".encode()
+    ).hexdigest()
+    summary = (
+        f"全网 RPC 节点已切换：{from_label} → {to_label}"
+        f"（{mode}，原因：{reason}；协议级变更，无单一子网编号）"
+    )
+    return {
+        "event_id": event_id,
+        "network": network,
+        "netuid": 0,
+        "event_type": RPC_SWITCH_EVENT_TYPE,
+        "event_name": RPC_SWITCH_EVENT_NAME,
+        "source": "chain",
+        "source_url": to_url,
+        "event_at": detected_at,
+        "summary": summary,
+        "details": {
+            "from_url": from_url,
+            "to_url": to_url,
+            "from_label": from_label,
+            "to_label": to_label,
+            "mode": mode,
+            "reason": reason,
+            "height": decision.get("height"),
+            "detection_method": "rpc_failover",
+            "network_wide": True,
+            "priority_level": 2,
+        },
+        "raw_data": {
+            "from": from_url,
+            "to": to_url,
+            "reason": reason,
+            "manual": bool(decision.get("manual")),
+        },
+        "block_number": None,
+        "block_hash": None,
+        "event_index": None,
+        "chain_status": "observed",
+        "enrichment_status": "complete",
+        "confidence": "high",
+    }
+
+
 def _mainnet_block_liveness_step(
     cursor: dict[str, Any] | None,
     best_height: int,
@@ -516,6 +580,12 @@ class ChainCollector:
         self.substrate = self._new_substrate()
         self._connection_generation += 1
         self.status("chain", "connected", {"network": self.network, "endpoint": self.url})
+
+    def set_url(self, url: str) -> None:
+        """RPC 切换后让事件采集与 HTTP RPC 辅助函数跟随当前节点。"""
+
+        self.url = url
+        self.force_reconnect()
 
     def force_reconnect(self) -> dict[str, Any]:
         """Drop this collector's adapter handle so the run loop reconnects."""
@@ -2268,6 +2338,21 @@ class ChainCollector:
                 except Exception:
                     pass
                 self.substrate = None
+                switched = None
+                if is_transport_error(exc):
+                    switched = get_failover_manager().record_failure(
+                        self.url, f"{type(exc).__name__}: {exc}"
+                    )
+                if switched and switched.get("changed"):
+                    backoff = 1.0
+                    self.status("chain", "connecting", {
+                        "network": self.network,
+                        "endpoint": self.url,
+                        "rpc_failover": True,
+                        "updated_at": now_iso(),
+                    })
+                    stop.wait(backoff)
+                    continue
                 stop.wait(backoff)
                 backoff = min(backoff * 2, 60.0)
 

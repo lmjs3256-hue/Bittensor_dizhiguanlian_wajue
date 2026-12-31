@@ -6,13 +6,13 @@ import json
 import logging
 import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from ..config import DEFAULT_RPC_URL, ROOT_DIR, event_database_path
 from ..shared_chain import shared_chain_stats
-from .chain import ChainCollector
+from .chain import ChainCollector, rpc_switch_event
 from .github import GitHubCollector
 from .legacy_inherit import default_legacy_event_db, inherit_legacy_event_state
 from .log_store import SQLiteLogHandler
@@ -219,6 +219,33 @@ class EventMonitorRuntime:
                 if callable(reconnect):
                     return {"reset": True, **reconnect()}
             return {"reset": False, "state": "unavailable"}
+
+    def set_chain_rpc(self, url: str) -> None:
+        """RPC 切换后同步事件监控的当前节点与采集器地址。"""
+
+        with self._lock:
+            if self.settings is not None:
+                self.settings = replace(self.settings, chain_rpc=url)
+            for name, worker in self._workers:
+                if name == "chain":
+                    setter = getattr(worker, "set_url", None)
+                    if callable(setter):
+                        setter(url)
+
+    def publish_rpc_switch_event(self, decision: dict[str, Any]) -> bool:
+        """把节点切换作为全网级重点事件推入事件流（1.0.50）。"""
+
+        context = self.context
+        if context is None:
+            return False
+        event = rpc_switch_event(
+            decision,
+            network=self.settings.network if self.settings else "finney",
+        )
+        stored, created = context.store.create_event(event)
+        if created:
+            context.hub.publish(stored, "discovered")
+        return created
 
     def _create_application(self, settings: RuntimeSettings) -> tuple[AppContext, list[tuple[str, Any]]]:
         store = Store(settings.database)

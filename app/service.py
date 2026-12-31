@@ -45,6 +45,7 @@ from .db import (
 from . import license as license_mod
 from . import interlink
 from . import settings_store
+from .rpc_failover import CHAIN_CURSOR_KEY, DEFAULT_RPC_URL
 from .builtin_addresses import BUILTIN_SOURCE_PREFIX, builtin_entries, is_builtin_source
 from .inputs import (
     InputError,
@@ -1148,6 +1149,36 @@ class LinkService:
         self._stop: asyncio.Event | None = None
         self._task: asyncio.Task | None = None
         self._continuous = False
+
+    def set_rpc_url(self, rpc_url: str) -> None:
+        """RPC 故障切换后更新本服务的当前节点地址。"""
+
+        self.rpc_url = rpc_url
+
+    def _load_chain_cursor(self, db: Any) -> Any:
+        """读取本地索引游标（1.0.50 起用固定逻辑键，切节点不分裂）。
+
+        首次读取时从旧的按 URL 存储的游标继承 last_block / last_hash，
+        避免升级后从 0 重扫历史；旧行保留不动，便于回溯。
+        """
+
+        cursor = db.get(ChainCursor, CHAIN_CURSOR_KEY)
+        if cursor is not None:
+            return cursor
+        for legacy_url in dict.fromkeys((self.rpc_url, DEFAULT_RPC_URL)):
+            legacy = db.get(ChainCursor, legacy_url)
+            if legacy is None:
+                continue
+            cursor = ChainCursor(
+                rpc_url=CHAIN_CURSOR_KEY,
+                last_block=legacy.last_block,
+                last_hash=legacy.last_hash,
+                updated_at=legacy.updated_at,
+            )
+            db.add(cursor)
+            db.flush()
+            return cursor
+        return None
 
     def import_rows(self, rows: list[dict[str, Any]], source: str) -> dict[str, int]:
         inserted = updated = skipped = 0
@@ -5338,9 +5369,7 @@ class LinkService:
             lease = lock.lease_until.replace(tzinfo=timezone.utc) if lock else None
             if lock is not None and lease is not None and lease >= now:
                 raise ScanBusyError("a scan job is already running")
-            cursor = db.scalar(
-                select(ChainCursor).where(ChainCursor.rpc_url == self.rpc_url)
-            )
+            cursor = self._load_chain_cursor(db)
             last = cursor.last_block if cursor else None
             if lock is None:
                 lock = ScanLock(lock_name="chain-scan", lease_until=now + timedelta(minutes=8))
@@ -5369,17 +5398,23 @@ class LinkService:
             http_url = self.rpc_url.replace("wss://", "https://", 1).replace(
                 "ws://", "http://", 1
             )
-            response = httpx.post(
-                http_url,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "chain_getHeader",
-                    "params": [],
-                },
-                timeout=25,
-            ).json()
-            head = int(response["result"]["number"], 16)
+            try:
+                response = httpx.post(
+                    http_url,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "chain_getHeader",
+                        "params": [],
+                    },
+                    timeout=25,
+                ).json()
+                head = int(response["result"]["number"], 16)
+            except Exception as exc:  # noqa: BLE001 - 连接故障计入自动切换
+                from .rpc_failover import get_failover_manager
+
+                get_failover_manager().record_failure(self.rpc_url, f"{type(exc).__name__}: {exc}")
+                raise
 
             def commit_batch(rows: list[dict[str, Any]], block_number: int, block_hash: str) -> None:
                 inserted = self.database.ingest_transfers(rows)
@@ -5390,9 +5425,9 @@ class LinkService:
                         row.scanned_blocks += 1
                         row.transfer_count += inserted
                         row.end_block = block_number
-                    cursor = db.get(ChainCursor, self.rpc_url)
+                    cursor = self._load_chain_cursor(db)
                     if cursor is None:
-                        cursor = ChainCursor(rpc_url=self.rpc_url)
+                        cursor = ChainCursor(rpc_url=CHAIN_CURSOR_KEY)
                         db.add(cursor)
                     cursor.last_block = block_number
                     cursor.last_hash = block_hash

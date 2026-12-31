@@ -516,6 +516,18 @@
       "supports_completion": false,
       "netuid_required": false,
       "priority_level": 2
+    },
+    {
+      "id": "rpc_endpoint_switched",
+      "label": "RPC 节点自动切换",
+      "event_type": "RPC节点",
+      "event_name": "Chain.RpcEndpointSwitched",
+      "description": "全网级重点：主网 RPC 连接异常时自动切换到下一个可用官方节点",
+      "summary": "全网 RPC 节点已切换（协议级变更，无单一子网编号；模拟）",
+      "completed_summary": "",
+      "supports_completion": false,
+      "netuid_required": false,
+      "priority_level": 2
     }
   ]
 }

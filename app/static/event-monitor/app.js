@@ -1525,9 +1525,119 @@ async function renderSettingsView() {
   });
   blockCard.append(blockStatus, blockLine, blockHelp);
   el.infoView.append(blockCard);
-  request("/event-api/settings/mainnet-block-monitor")
-    .then(renderBlockStatus)
-    .catch((error) => { blockStatus.textContent = error.message; });
+
+  // 主网 RPC 节点自动切换（1.0.50）：官方三节点兜底 + 自定义节点 + 手动切换。
+  const rpcCard = infoElement("section", "settings-card");
+  const rpcStatus = infoElement("div", "settings-status", "正在读取主网 RPC 节点状态…");
+  const rpcLine = infoElement("label", "archive-toggle check-line");
+  const rpcToggle = infoElement("input");
+  rpcToggle.type = "checkbox";
+  rpcToggle.id = "rpc-failover-toggle";
+  rpcLine.append(rpcToggle, document.createTextNode(" 主网 RPC 节点自动切换"));
+  const rpcHelp = infoElement(
+    "small", "",
+    "官方候选顺序：Finney 主入口 → 主网 Archive → 主网 Lite。连续失败自动切到下一个可用节点，恢复后不自动回切；节点切换会在事件流推送「· 重点」事件。Lite 节点仅保留近期状态，历史查询可能受限。",
+  );
+  const rpcSelect = infoElement("select");
+  rpcSelect.id = "rpc-endpoint-select";
+  rpcSelect.className = "rpc-endpoint-select";
+  const rpcActions = infoElement("div", "settings-actions");
+  const rpcSwitch = infoElement("button", "button primary", "立即切换");
+  rpcSwitch.type = "button";
+  rpcSwitch.id = "rpc-endpoint-switch";
+  const rpcDefault = infoElement("button", "button ghost", "恢复默认节点");
+  rpcDefault.type = "button";
+  rpcDefault.id = "rpc-endpoint-default";
+  rpcActions.append(rpcSelect, rpcSwitch, rpcDefault);
+  const rpcCustom = infoElement("div", "settings-actions");
+  const rpcCustomInput = infoElement("input");
+  rpcCustomInput.type = "text";
+  rpcCustomInput.placeholder = "自定义 wss:// 节点地址";
+  rpcCustomInput.id = "rpc-custom-url";
+  const rpcAdd = infoElement("button", "button ghost", "添加自定义节点");
+  rpcAdd.type = "button";
+  rpcAdd.id = "rpc-custom-add";
+  rpcCustom.append(rpcCustomInput, rpcAdd);
+  const rpcList = infoElement("div", "rpc-endpoint-list");
+  rpcList.id = "rpc-endpoint-list";
+
+  const renderRpcStatus = (data) => {
+    rpcToggle.checked = Boolean(data.enabled);
+    const active = (data.endpoints || []).find((item) => item.active);
+    rpcStatus.className = `settings-status ${active && active.reachable ? "ok" : "anonymous"}`;
+    const activeText = active
+      ? `当前节点：${active.label}（${active.url}）${active.reachable ? `，高度 ${active.height ?? "待核实"}` : "，探测不可达"}`
+      : "当前节点待核实";
+    const failText = data.consecutive_failures
+      ? `；连续失败 ${data.consecutive_failures}/${data.fail_threshold} 次`
+      : "";
+    rpcStatus.textContent = `${activeText}${failText}。${data.message}`;
+    const previous = rpcSelect.value;
+    rpcSelect.replaceChildren();
+    (data.endpoints || []).forEach((item) => {
+      const option = infoElement("option", "", `${item.label} · ${item.reachable ? "可达" : "不可达"}`);
+      option.value = item.url;
+      rpcSelect.append(option);
+    });
+    if (previous && (data.endpoints || []).some((item) => item.url === previous)) {
+      rpcSelect.value = previous;
+    } else if (active) {
+      rpcSelect.value = active.url;
+    }
+    rpcList.replaceChildren();
+    (data.endpoints || []).forEach((item) => {
+      const row = infoElement("div", `rpc-endpoint-row${item.active ? " active" : ""}`);
+      const main = infoElement("div", "", `${item.active ? "● " : ""}${item.label}${item.custom ? "（自定义）" : ""} · ${item.reachable ? `可达，高度 ${item.height ?? "待核实"}` : `不可达：${item.error || "未知原因"}`}`);
+      const meta = infoElement("div", "rpc-endpoint-meta", item.url);
+      row.append(main, meta);
+      if (item.custom) {
+        const remove = infoElement("button", "button ghost", "移除");
+        remove.type = "button";
+        remove.addEventListener("click", () => updateRpc({ custom_url: item.url, action: "remove" }, "自定义节点已移除"));
+        row.append(remove);
+      }
+      rpcList.append(row);
+    });
+  };
+  const updateRpc = async (payload, okMessage) => {
+    rpcToggle.disabled = true;
+    rpcSwitch.disabled = true;
+    rpcDefault.disabled = true;
+    rpcAdd.disabled = true;
+    try {
+      const data = await request("/event-api/settings/rpc-endpoints", {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      renderRpcStatus(data);
+      showToast(okMessage);
+    } catch (error) {
+      showToast(error.message);
+    } finally {
+      rpcToggle.disabled = false;
+      rpcSwitch.disabled = false;
+      rpcDefault.disabled = false;
+      rpcAdd.disabled = false;
+    }
+  };
+  rpcToggle.addEventListener("change", () => updateRpc(
+    { enabled: rpcToggle.checked },
+    rpcToggle.checked ? "RPC 自动切换已开启" : "RPC 自动切换已关闭",
+  ));
+  rpcSwitch.addEventListener("click", () => updateRpc({ url: rpcSelect.value }, "已切换 RPC 节点"));
+  rpcDefault.addEventListener("click", () => updateRpc({ reset_default: true }, "已恢复默认 Finney 主入口"));
+  rpcAdd.addEventListener("click", () => {
+    const url = rpcCustomInput.value.trim();
+    if (!url) { showToast("请输入自定义 RPC 地址"); return; }
+    updateRpc({ custom_url: url, action: "add" }, "自定义节点已添加").then(() => {
+      if (rpcCustomInput.value.trim() === url) rpcCustomInput.value = "";
+    });
+  });
+  rpcCard.append(rpcStatus, rpcLine, rpcHelp, rpcActions, rpcCustom, rpcList);
+  el.infoView.append(rpcCard);
+  request("/event-api/settings/rpc-endpoints?probe=1")
+    .then(renderRpcStatus)
+    .catch((error) => { rpcStatus.textContent = error.message; });
 }
 
 async function renderProfilesView() {

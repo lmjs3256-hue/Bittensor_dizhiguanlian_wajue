@@ -661,3 +661,25 @@ def api_keys_storage_kind() -> str:
     if "plain" in encs:
         return "plain"
     return "dpapi" if "dpapi" in encs else ""
+
+
+# -- 主网 RPC 节点自动切换（1.0.50） ---------------------------------------
+_RPC_FAILOVER_FIELD = "rpc_failover"
+
+
+def load_rpc_failover() -> dict[str, Any]:
+    """读回当前 RPC 节点与自动切换设置；缺省返回空字典。"""
+
+    with _keys_lock:
+        state = _read().get(_RPC_FAILOVER_FIELD)
+    return dict(state) if isinstance(state, dict) else {}
+
+
+def save_rpc_failover(state: dict[str, Any]) -> bool:
+    """原子更新 RPC 切换设置，复用 key 池锁避免整体读写互相覆盖。"""
+
+    with _keys_lock:
+        data = _read()
+        data["version"] = 1
+        data[_RPC_FAILOVER_FIELD] = dict(state or {})
+        return _write(data)

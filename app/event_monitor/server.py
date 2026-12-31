@@ -16,6 +16,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from ..rpc_failover import get_failover_manager
 from ..validation import is_valid_ss58 as is_valid_ss58_address
 
 from .address_monitor import (
@@ -297,6 +298,10 @@ class MonitorHandler(SimpleHTTPRequestHandler):
                 return
             if path == "/api/settings/mainnet-block-monitor":
                 self._json(self._mainnet_block_monitor_settings())
+                return
+            if path == "/api/settings/rpc-endpoints":
+                probe_all = urllib.parse.parse_qs(self.path).get("probe", ["0"])[0] == "1"
+                self._json(self._rpc_endpoints_settings(probe_all=probe_all))
                 return
             if path == "/api/addresses":
                 network = _first(query, "network") or "finney"
@@ -720,6 +725,29 @@ class MonitorHandler(SimpleHTTPRequestHandler):
                 )
                 self._json(self._mainnet_block_monitor_settings())
                 return
+            if path == "/api/settings/rpc-endpoints":
+                body = self._body()
+                manager = get_failover_manager()
+                switch = None
+                if "enabled" in body:
+                    manager.set_enabled(bool(body["enabled"]))
+                if body.get("reset_default"):
+                    switch = manager.reset_default()
+                elif "url" in body:
+                    try:
+                        switch = manager.switch_to(str(body["url"]), reason="手动切换节点")
+                    except RuntimeError as exc:
+                        raise ValueError(str(exc)) from exc
+                elif "custom_url" in body:
+                    action = str(body.get("action") or "add").strip().lower()
+                    if action == "remove":
+                        manager.remove_custom_url(str(body["custom_url"]))
+                    elif action == "add":
+                        manager.add_custom_url(str(body["custom_url"]))
+                    else:
+                        raise ValueError("custom_url 的 action 只支持 add / remove")
+                self._json({**self._rpc_endpoints_settings(), "switch": switch})
+                return
             address_match = re.fullmatch(r"/api/addresses/(\d+)", path)
             if address_match:
                 body = self._body()
@@ -905,6 +933,11 @@ class MonitorHandler(SimpleHTTPRequestHandler):
                 if enabled else "主网区块恢复监控已关闭，不再推送停块/恢复事件。"
             ),
         }
+
+    def _rpc_endpoints_settings(self, *, probe_all: bool = False) -> dict[str, Any]:
+        """返回 RPC 候选节点、探测状态与当前节点，供系统设置页展示。"""
+
+        return get_failover_manager().status(probe_all=probe_all)
 
     def _github_settings(self) -> dict[str, Any]:
         configured = bool(os.getenv("GITHUB_TOKEN", "").strip())
