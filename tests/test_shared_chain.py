@@ -13,6 +13,7 @@ from app.shared_chain import (
     PRIORITY_EVENT,
     PRIORITY_NORMAL,
     SharedChainGateway,
+    SharedChainResetError,
     configure_shared_chain,
     shutdown_shared_chain,
 )
@@ -174,3 +175,53 @@ def test_manual_reset_releases_pending_event_future():
         assert gateway.run_sync(PRIORITY_EVENT, lambda _client: "ok", timeout=2) == "ok"
     finally:
         gateway.close()
+
+
+def test_background_timeout_resets_connection_without_counting_rpc_failure():
+    """1.0.52：后台索引扫描超时只释放连接，不算节点故障；事件超时也只报一次。"""
+
+    import time as _time
+
+    failures: list[tuple[str, str]] = []
+    started = threading.Event()
+
+    class Client:
+        async def initialize(self):
+            return None
+
+        async def close(self):
+            return None
+
+    async def hang(_client):
+        started.set()
+        await asyncio.Event().wait()
+
+    gateway = SharedChainGateway(
+        "fake://chain",
+        client_factory=Client,
+        on_failure=lambda url, reason: failures.append((url, reason)),
+    )
+    try:
+        with pytest.raises(TimeoutError, match="timed out"):
+            gateway.run_sync(PRIORITY_NORMAL, hang, timeout=0.08)
+        assert started.wait(timeout=2)
+        _time.sleep(0.2)
+        assert failures == []
+        assert gateway.stats()["resets"] == 1
+
+        with pytest.raises(TimeoutError, match="timed out"):
+            gateway.run_sync(PRIORITY_EVENT, hang, timeout=0.08)
+        deadline = _time.time() + 2
+        while not failures and _time.time() < deadline:
+            _time.sleep(0.02)
+        assert len(failures) == 1
+        assert "timeout" in failures[0][1]
+    finally:
+        gateway.close()
+
+
+def test_gateway_reset_error_is_internal_not_transport():
+    from app.shared_chain import is_transport_error
+
+    assert issubclass(SharedChainResetError, RuntimeError)
+    assert is_transport_error(SharedChainResetError("shared chain reset: operation timeout after 120s")) is False

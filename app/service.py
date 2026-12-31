@@ -5393,28 +5393,16 @@ class LinkService:
             collector = RPCCollector(self.rpc_url)
             # Fetch current head once to set the default scan range, then use a
             # dedicated collection call. This keeps each request bounded.
-            import httpx
+            # 1.0.52：统一走直连探测（不经 HTTP_PROXY 等环境变量代理），与
+            # WebSocket 主链路同一网络路径，避免本机代理端口变化时误报节点故障。
+            from .rpc_failover import get_failover_manager, probe_rpc_url
 
-            http_url = self.rpc_url.replace("wss://", "https://", 1).replace(
-                "ws://", "http://", 1
-            )
-            try:
-                response = httpx.post(
-                    http_url,
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "chain_getHeader",
-                        "params": [],
-                    },
-                    timeout=25,
-                ).json()
-                head = int(response["result"]["number"], 16)
-            except Exception as exc:  # noqa: BLE001 - 连接故障计入自动切换
-                from .rpc_failover import get_failover_manager
-
-                get_failover_manager().record_failure(self.rpc_url, f"{type(exc).__name__}: {exc}")
-                raise
+            probe = probe_rpc_url(self.rpc_url, timeout=25.0)
+            if not probe.get("ok"):
+                error_text = str(probe.get("error") or "链头读取失败")
+                get_failover_manager().record_failure(self.rpc_url, error_text)
+                raise RuntimeError(error_text)
+            head = int(probe["height"])
 
             def commit_batch(rows: list[dict[str, Any]], block_number: int, block_hash: str) -> None:
                 inserted = self.database.ingest_transfers(rows)

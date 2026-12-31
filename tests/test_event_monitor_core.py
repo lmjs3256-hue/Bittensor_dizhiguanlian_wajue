@@ -817,6 +817,19 @@ class ChainShapeTests(unittest.TestCase):
                 self.assertEqual(normalized["netuid"], 17, rule["id"])
                 self.assertTrue(normalized["summary"].startswith("SN17 "), rule["id"])
 
+    def test_discarded_state_error_wording_matches_real_sdk_message(self) -> None:
+        """1.0.52：链库实际抛的是「State discarded for 0x…」，旧匹配漏了这句，
+        事件采集会卡在已丢弃的旧块上无限重试（实测卡在 degraded 不前进）。"""
+
+        real = RuntimeError(
+            "StateDiscardedError: State discarded for 0x52b5d66acffd698bed6aeb798de7032283b1d48efee06f80225eb21f1e4777ec. "
+            "This indicates the block is too old, and you should instead make this request using an archive node."
+        )
+        self.assertTrue(ChainCollector._state_was_discarded(real))
+        self.assertTrue(ChainCollector._state_was_discarded(RuntimeError("UnknownBlock: State already discarded")))
+        self.assertTrue(ChainCollector._state_was_discarded(RuntimeError("Client error: Unknown block")))
+        self.assertFalse(ChainCollector._state_was_discarded(RuntimeError("Upstream overloaded")))
+
     def test_discarded_state_fast_forwards_to_live_head(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             store = Store(Path(folder) / "events.db")

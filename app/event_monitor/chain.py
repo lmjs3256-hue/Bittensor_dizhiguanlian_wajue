@@ -27,8 +27,8 @@ from .github import parse_github_repository
 from .rules import event_fields, get_rule
 from .storage import Store, now_iso
 from .substrate_adapter import AsyncSubstrateAdapter
-from ..rpc_failover import get_failover_manager
-from ..shared_chain import is_transport_error
+from ..rpc_failover import open_direct
+from ..shared_chain import SharedChainResetError
 
 LOG = logging.getLogger(__name__)
 EVENT_PARSER_STATE = "chain:dict-event-parser:v2"
@@ -2265,7 +2265,9 @@ class ChainCollector:
     def _state_was_discarded(exc: Exception) -> bool:
         message = str(exc).casefold()
         return (
-            "state already discarded" in message
+            "state discarded" in message
+            or "state already discarded" in message
+            or "statediscarded" in message
             or "unknown block" in message
             or "unknownblock" in message
         )
@@ -2329,6 +2331,21 @@ class ChainCollector:
                 backoff = 1.0
                 stop.wait(self.poll_seconds)
             except Exception as exc:
+                # 网关因超时重置/切换节点而重建连接时，挂起请求会收到
+                # SharedChainResetError。这是内部状态迁移，既不是节点故障，
+                # 也不需要记一条 critical 告警；丢掉旧句柄稍等重连即可。
+                if isinstance(exc, SharedChainResetError):
+                    LOG.info("Chain collector reconnecting after gateway reset: %s", exc)
+                    self.substrate = None
+                    self.status("chain", "connecting", {
+                        "network": self.network,
+                        "endpoint": self.url,
+                        "reason": str(exc)[:200],
+                        "updated_at": now_iso(),
+                    })
+                    backoff = 1.0
+                    stop.wait(0.5)
+                    continue
                 LOG.exception("Chain collector error")
                 self.status("chain", "degraded", {"error": str(exc), "updated_at": now_iso()})
                 self.store.add_alert("chain", "critical", "RPC unavailable" if "connect" in str(exc).lower() else str(exc)[:400])
@@ -2338,21 +2355,8 @@ class ChainCollector:
                 except Exception:
                     pass
                 self.substrate = None
-                switched = None
-                if is_transport_error(exc):
-                    switched = get_failover_manager().record_failure(
-                        self.url, f"{type(exc).__name__}: {exc}"
-                    )
-                if switched and switched.get("changed"):
-                    backoff = 1.0
-                    self.status("chain", "connecting", {
-                        "network": self.network,
-                        "endpoint": self.url,
-                        "rpc_failover": True,
-                        "updated_at": now_iso(),
-                    })
-                    stop.wait(backoff)
-                    continue
+                # RPC 故障计数统一由共享网关与健康巡检负责：这里再报一次会让
+                # 同一次失败被记两遍，两次阈值瞬间踩满并误切换节点（1.0.52）。
                 stop.wait(backoff)
                 backoff = min(backoff * 2, 60.0)
 
@@ -2531,7 +2535,7 @@ def _scan_subnet_identities_http(url: str, block_hash: str | None) -> list[tuple
         last_error = None
         for _ in range(2):
             try:
-                with urllib.request.urlopen(request, timeout=15) as response:
+                with open_direct(request, timeout=15) as response:
                     data = json.loads(response.read().decode("utf-8"))
                 if data.get("error"):
                     raise RuntimeError(data["error"].get("message", "HTTP RPC error"))
@@ -2605,7 +2609,7 @@ def _scan_trading_states_http(url: str, block_hash: str | None) -> tuple[list[di
             endpoint, data=payload,
             headers={"Content-Type": "application/json", "User-Agent": "bittensor-event-monitor/0.1"},
         )
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with open_direct(request, timeout=15) as response:
             data = json.loads(response.read().decode("utf-8"))
         if data.get("error"):
             raise RuntimeError(data["error"].get("message", "HTTP RPC error"))

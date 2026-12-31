@@ -42,6 +42,18 @@ PROBE_TIMEOUT_SECONDS = 6.0
 STATUS_CACHE_SECONDS = 20.0
 MAX_CUSTOM_ENDPOINTS = 8
 
+#: HTTP JSON-RPC 统一直连：链库的 WebSocket 客户端走裸 socket（不读 HTTP_PROXY/
+#: HTTPS_PROXY），而 urllib/httpx 默认会读环境变量里的本机代理。V2Ray 重启后
+#: 代理端口会变，走代理的探测与 HTTP 辅助查询就会出现 SSL EOF / 超时，明明
+#: WebSocket 主链路好好的。这里强制不走环境变量代理，和 WebSocket 保持同一路径。
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def open_direct(request: urllib.request.Request, *, timeout: float) -> Any:
+    """用直连 opener 发 HTTP 请求（禁用环境变量代理）。"""
+
+    return _DIRECT_OPENER.open(request, timeout=timeout)
+
 
 def normalize_rpc_url(url: str) -> str:
     """校验并规范化 RPC 地址，只接受 ws/wss/http/https。"""
@@ -78,7 +90,7 @@ def probe_rpc_url(url: str, *, timeout: float = PROBE_TIMEOUT_SECONDS) -> dict[s
         headers={"Content-Type": "application/json", "User-Agent": "bittensor-wallet-link-intel/1.0"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_direct(request, timeout=timeout) as response:
             data = json.loads(response.read().decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("RPC 响应不是 JSON 对象")

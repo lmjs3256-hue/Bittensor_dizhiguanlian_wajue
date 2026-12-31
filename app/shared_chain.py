@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 import threading
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -15,20 +16,59 @@ PRIORITY_NORMAL = 100
 DEFAULT_EVENT_TIMEOUT_SECONDS = 30.0
 DEFAULT_NORMAL_TIMEOUT_SECONDS = 120.0
 
+#: 只有真正的连接/传输故障才进入 RPC 故障切换计数。
+#: 注意：HTTP 状态码用独立正则按“完整数字”匹配——以前把 "502"/"503"/"504"
+#: 当普通子串匹配，区块哈希（十六进制）里凑出 503 就把业务报错误判成传输故障，
+#: 触发了一次莫名其妙的切节点（1.0.52）。
 _TRANSPORT_ERROR_MARKERS = (
     "timeout", "timed out", "connection", "closed", "reset", "refused",
-    "502", "503", "504", "bad gateway", "tunnel", "websocket", "wsconnect",
+    "bad gateway", "tunnel", "websocket", "wsconnect",
     "ssl", "eof", "broken pipe", "network", "unreachable",
     "server disconnected", "temporary failure", "disconnect",
+    "upstream overloaded",
 )
+_HTTP_STATUS_RE = re.compile(r"\b50[234]\b")
+
+#: 链上业务错误：节点明确告知“这块数据读不到/不存在”，重试或换节点都无效，
+#: 绝不能计入 RPC 故障切换。事件采集需要识别这些文案并快进到链头（1.0.52）。
+_BUSINESS_ERROR_MARKERS = (
+    "state discarded",
+    "state already discarded",
+    "statediscarded",
+    "unknown block",
+    "unknownblock",
+    "block not found",
+    "extrinsic not found",
+)
+
+
+class SharedChainTimeoutError(TimeoutError):
+    """网关侧 RPC 操作超时。
+
+    故障计数由网关按一次超时记一次；调用方捕获后不要再次 ``record_failure``，
+    否则一次超时会被记成两次，直接踩满切换阈值。
+    """
+
+
+class SharedChainResetError(RuntimeError):
+    """共享连接被网关主动重建（超时重置、切节点、关闭）时挂起请求收到的异常。
+
+    这是网关内部状态迁移的产物，不代表节点又坏了一次；不能计入故障切换。
+    """
 
 
 def is_transport_error(exc: BaseException) -> bool:
     """只把连接/传输类故障计入 RPC 切换，避免业务错误误触发切节点。"""
 
+    if isinstance(exc, (SharedChainResetError, SharedChainTimeoutError)):
+        return False
+    message = str(exc).casefold()
+    if any(marker in message for marker in _BUSINESS_ERROR_MARKERS):
+        return False
     if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
         return True
-    message = str(exc).casefold()
+    if _HTTP_STATUS_RE.search(message):
+        return True
     return any(marker in message for marker in _TRANSPORT_ERROR_MARKERS)
 
 
@@ -129,7 +169,9 @@ class SharedChainGateway:
                     item.future.set_result(result)
             except asyncio.CancelledError:
                 if not item.future.done():
-                    item.future.set_exception(RuntimeError("shared chain operation cancelled"))
+                    item.future.set_exception(
+                        SharedChainResetError("shared chain operation cancelled")
+                    )
                 raise
             except Exception as exc:  # noqa: BLE001 - propagated to the caller
                 with self._lock:
@@ -194,9 +236,13 @@ class SharedChainGateway:
             with self._lock:
                 self._counters["timeouts"] += 1
             future.cancel()
+            # 单连接串行执行时，卡死的后台任务会堵住后续事件请求：超时后重建连接
+            # 释放 worker 是必要的，但只有事件级超时才算节点不健康；后台索引扫描
+            # 的慢查询不应触发 RPC 切换，也绝不重复向故障管理器报错。
             self.reset(reason=f"operation timeout after {effective_timeout:g}s")
-            self._notify_failure(f"operation timeout after {effective_timeout:g}s")
-            raise TimeoutError(
+            if priority <= PRIORITY_EVENT:
+                self._notify_failure(f"operation timeout after {effective_timeout:g}s")
+            raise SharedChainTimeoutError(
                 f"shared chain operation timed out after {effective_timeout:g}s"
             ) from exc
 
@@ -222,8 +268,9 @@ class SharedChainGateway:
                 self.reset,
                 reason=f"operation timeout after {effective_timeout:g}s",
             )
-            self._notify_failure(f"operation timeout after {effective_timeout:g}s")
-            raise TimeoutError(
+            if priority <= PRIORITY_EVENT:
+                self._notify_failure(f"operation timeout after {effective_timeout:g}s")
+            raise SharedChainTimeoutError(
                 f"shared chain operation timed out after {effective_timeout:g}s"
             ) from exc
 
@@ -396,7 +443,9 @@ class SharedChainGateway:
 
             current = self._current_item
             if current is not None and not current.future.done():
-                current.future.set_exception(RuntimeError(f"shared chain reset: {reason}"))
+                current.future.set_exception(
+                    SharedChainResetError(f"shared chain reset: {reason}")
+                )
             self._current_item = None
 
             queue = self._queue
@@ -405,7 +454,7 @@ class SharedChainGateway:
                     item = queue.get_nowait()
                     if not item.future.done():
                         item.future.set_exception(
-                            RuntimeError(f"shared chain reset: {reason}")
+                            SharedChainResetError(f"shared chain reset: {reason}")
                         )
 
             client = self._client
@@ -482,7 +531,9 @@ class SharedChainGateway:
                 while not self._queue.empty():
                     item = self._queue.get_nowait()
                     if not item.future.done():
-                        item.future.set_exception(RuntimeError("shared chain gateway closed"))
+                        item.future.set_exception(
+                            SharedChainResetError("shared chain gateway closed")
+                        )
             if self._client is not None:
                 try:
                     await self._client.close()

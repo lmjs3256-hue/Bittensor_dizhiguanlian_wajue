@@ -31,7 +31,12 @@ from app.event_monitor.rules import load_simulation_signals
 from app.event_monitor.runtime import settings_from_env
 from app.event_monitor.storage import Store
 from app.service import LinkService
-from app.shared_chain import SharedChainGateway, is_transport_error
+from app.shared_chain import (
+    SharedChainGateway,
+    SharedChainResetError,
+    SharedChainTimeoutError,
+    is_transport_error,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 RULES_PATH = ROOT / "app" / "event_monitor" / "config" / "event_rules.json"
@@ -83,28 +88,28 @@ class RpcFailoverCoreTests(unittest.TestCase):
         rpc_failover.probe_rpc_url = self._probe
         opened = []
 
-        def fake_urlopen(request, timeout=6.0):
+        def fake_open(request, *, timeout):
             opened.append((request.full_url, timeout))
             return _FakeResponse({"jsonrpc": "2.0", "id": 1, "result": {"number": "0x960d97"}})
 
-        orig = rpc_failover.urllib.request.urlopen
-        rpc_failover.urllib.request.urlopen = fake_urlopen
+        orig = rpc_failover.open_direct
+        rpc_failover.open_direct = fake_open
         try:
             result = rpc_failover.probe_rpc_url(ARCHIVE)
         finally:
-            rpc_failover.urllib.request.urlopen = orig
+            rpc_failover.open_direct = orig
         self.assertTrue(result["ok"])
         self.assertEqual(result["height"], int("0x960d97", 16))
         self.assertEqual(opened[0][0], "https://archive.chain.opentensor.ai:443")
 
-        def fail_urlopen(request, timeout=6.0):
+        def fail_open(request, *, timeout):
             raise URLError("connection refused")
 
-        rpc_failover.urllib.request.urlopen = fail_urlopen
+        rpc_failover.open_direct = fail_open
         try:
             failed = rpc_failover.probe_rpc_url(ARCHIVE)
         finally:
-            rpc_failover.urllib.request.urlopen = orig
+            rpc_failover.open_direct = orig
         self.assertFalse(failed["ok"])
         self.assertIn("connection refused", failed["error"])
 
@@ -173,8 +178,22 @@ class RpcFailoverCoreTests(unittest.TestCase):
     def test_transport_error_classification(self) -> None:
         self.assertTrue(is_transport_error(TimeoutError("timed out")))
         self.assertTrue(is_transport_error(RuntimeError("502 Bad Gateway")))
+        self.assertTrue(is_transport_error(RuntimeError("HTTP 503 Service Unavailable")))
         self.assertTrue(is_transport_error(OSError("connection reset")))
+        self.assertTrue(is_transport_error(RuntimeError("Upstream overloaded")))
         self.assertFalse(is_transport_error(RuntimeError("UnknownBlock: State already discarded")))
+        # 1.0.52：区块哈希含 "503" 片段的业务报错不能被当成 HTTP 503。
+        self.assertFalse(
+            is_transport_error(
+                RuntimeError(
+                    "State discarded for 0x78e71bc3d6dbc9ef0f9350c42bf5b8e93a5bbb3cc135a35a5fbf45032905513b. "
+                    "This indicates the block is too old, and you should instead make this request using an archive node."
+                )
+            )
+        )
+        # 网关内部重置/超时自己抛出的异常不算节点又坏了一次，避免重复计数。
+        self.assertFalse(is_transport_error(SharedChainResetError("shared chain reset: operation timeout after 120s")))
+        self.assertFalse(is_transport_error(SharedChainTimeoutError("shared chain operation timed out after 30s")))
 
     def test_shared_gateway_switch_url_in_place(self) -> None:
         created = []
